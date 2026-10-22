@@ -158,13 +158,19 @@ static void hyundai_canfd_rx_hook(const CANPacket_t *msg) {
     if (hyundai_canfd_alt_wheel_buttons && (msg->addr == 0x10bU)) {
       const bool res_button = GET_BIT(msg, 80U);
       const bool set_button = GET_BIT(msg, 81U);
+      // bit 82 is the speed knob pushed in, which is Hyundai's CANCEL code (0x04) acting as pause/resume on this car.
+      // It has to count as a user button interaction or controls are never allowed when the driver resumes with it
+      // (route 69fb86b6677ce882/00000104). openpilot cannot inject it: the TX hook below passes only 0x01 and 0x08.
+      const bool cancel_button = GET_BIT(msg, 82U);
       int cruise_button = 0;
-      if (res_button && !set_button) {
+      if (cancel_button) {
+        cruise_button = HYUNDAI_BTN_CANCEL;
+      } else if (res_button && !set_button) {
         cruise_button = HYUNDAI_BTN_RESUME;
       } else if (set_button && !res_button) {
         cruise_button = HYUNDAI_BTN_SET;
       } else {
-        // neither, or the unidentified 0x03 code
+        // neither, or the gap code (0x03)
       }
       const bool main_button = GET_BIT(msg, 83U);
       mads_button_press = GET_BIT(msg, 87U) ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;

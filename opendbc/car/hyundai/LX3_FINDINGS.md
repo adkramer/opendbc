@@ -376,7 +376,8 @@ MDPS fault flag suppressed two start-stop blips (37.4 s before drive-off, 196.0 
 | 0x01 | 80 | RES + | cluster set speed +1 per press; six spoofed frames resume the car |
 | 0x02 | 81 | SET − | cluster set speed −1 per press |
 | 0x03 | 80+81 | **gap** | `SCC_CONTROL.DISTANCE_SETTING` 2→1 and cluster `DISTANCE` 2→1 at 209.9 s |
-| 0x08 | 83 | **cruise button, a toggle** | press while off: `MainMode_ACC` + `ACCMode` → 1 (engage); press while engaged: `MainMode_ACC` → 0 (ACC off entirely, 217.99 s). There is no separate cancel code on this car. |
+| 0x04 | 82 | **speed knob pushed in** = Hyundai's `CANCEL`, which is pause/resume here | route `00000104`: pressed in standby, `ACCMode` 4→1 with `VSetDis` untouched. See below. |
+| 0x08 | 83 | **cruise button, a toggle** | press while off: `MainMode_ACC` + `ACCMode` → 1 (engage); press while engaged: `MainMode_ACC` → 0 (ACC off entirely, 217.99 s) |
 | 0x80 | 87 | LFA | the car's own `LFA_ICON` toggles after every pulse |
 
 **Now default:** `HyundaiLx3HdaSuppressionExperiment` defaults to 1 ("LX3 HDA Suppression": On), Off (0) stays
@@ -727,3 +728,45 @@ result is identical to the old toggle being on.
 Still open from route `0000009b`: the arming-latency range is bounded at the fast end by one sample, and the
 "Suppressing stock lane centering" alert has never rendered because the one arming lasted 260 ms.
 
+## The speed knob is the resume button (`00000104--913beabf14`, 2026-10-20)
+
+Byte 10 of 0x10B carries the same codes as `CRUISE_BUTTONS` does on other Hyundais, and 0x04 is the one we had never
+seen: the speed knob pushed in. Upstream already documents that value as `Buttons.CANCEL` with the note "on newer
+models, this is a pause/resume button", which is exactly how it behaves here.
+
+**It resumes at the stored set speed**, unlike RES+. Same drive, same cancel:
+
+| trigger | set speed before | after | engaged at |
+|---|---|---|---|
+| RES+ (0x01) at 84.61 s | 30 | **20** | 17.2 mph, the current speed |
+| knob (0x04) at 89.74 s | 30 | **30** | 19.3 mph, the stored speed kept |
+| knob (0x04) at 106.82 s | 30 | **30** | 9.8 mph, the stored speed kept |
+
+So the knob is the better way back after a brake cancel, and the "RES engages at current speed" behavior documented
+above is specific to RES+.
+
+**It used to leave openpilot behind.** Because the code was not decoded, both knob resumes left openpilot in
+lateral-only (the light blue border) while the car cruised normally. Two independent guards did it, and both had to be
+fixed together:
+
+- `carstate.py` sets `blockPcmEnable = not recent_button_interaction()`, and that helper only counts a decoded RES,
+  SET, CANCEL or main press. With the knob undecoded the deque stayed at NONE, so `pcmEnable` never fired on the
+  rising edge of `cruiseState.enabled`. The CAN decode of the cruise state itself was always correct: `enabled` went
+  true, `available` was true, `speed` read 30.
+- the panda's `hyundai_common_cruise_state_check` has the same gate on `hyundai_last_button_interaction`, so
+  `controls_allowed` stayed false while `controls_allowed_lateral` stayed true. Fixing only the openpilot side would
+  have enabled openpilot against a panda that still withheld controls, and `mismatch_counter` raises
+  `controlsMismatch`, an immediate disable, after 2 s.
+
+The consequence was worse than the border color. openpilot read the car as cruising while not enabled, raised
+`cruiseMismatch` 6.1 s later, and requested a cancel for the whole window: six 0x10B frames every 0.25 s from 90.12 s
+onward, 312 of them blocked by the panda between 90.1 s and 115.3 s. The only reason the driver's cruise survived is
+that the panda's cancel gate requires `controls_allowed`, which was false for the same reason. That gate was verified
+unchanged since it was added, and it still refuses every 0x10B frame whose byte 10 is not exactly 0x01, or 0x08 with
+cruise engaged, and only ever while controls are allowed.
+
+**Fix:** `CANCEL_BTN` at bit 82 in the DBC, decoded to `Buttons.CANCEL` in `carstate.py`, and `HYUNDAI_BTN_CANCEL` from
+bit 82 in the panda's 0x10B branch behind the existing alt-wheel-buttons flag. `ENABLE_BUTTONS` already contains
+CANCEL, and `allow_button_cancel` is False for Hyundai, so the press clears the enable block without ever raising
+`buttonCancel`. The code stays untransmittable by design, since the panda treats it as proof of a user press; there is
+a test for that.

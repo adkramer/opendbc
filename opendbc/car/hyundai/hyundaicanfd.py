@@ -123,9 +123,11 @@ def create_buttons(packer, CP, CAN, cnt, btn):
 
 def create_wheel_buttons_alt(packer, CAN, cnt, btn):
   # 2026 Palisade (LX3): button press in WHEEL_BUTTONS_ALT (0x10B, E-CAN). Byte 10 is a button-ID byte: RES_ACCEL is
-  # 0x01 (resume from a standstill) and the cruise button 0x08 is a toggle that turns ACC main off while engaged (there
-  # is no separate cancel button on this car). The car's own stream steps the counter by 2, so the caller passes
-  # counters continuing that sequence; the packer computes the 16-byte HKG CAN-FD checksum.
+  # 0x01 (resume from a standstill) and the cruise button 0x08 is a toggle that turns ACC main off while engaged.
+  # Note the asymmetry: a cancel request goes out as the cruise button (0x08), not as the car's own CANCEL code (0x04,
+  # the speed knob pushed in, which carstate decodes as Buttons.CANCEL). 0x04 is deliberately not transmittable, since
+  # the panda treats it as proof of a user button press. The car's own stream steps the counter by 2, so the caller
+  # passes counters continuing that sequence; the packer computes the 16-byte HKG CAN-FD checksum.
   values = {
     "COUNTER": cnt & 0xFF,
     "RES_ACCEL_BTN": 1 if btn == Buttons.RES_ACCEL else 0,

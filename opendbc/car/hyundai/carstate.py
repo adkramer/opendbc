@@ -312,13 +312,22 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     prev_lda_button = self.lda_button
     if self.CP.flags & HyundaiFlags.CANFD_ALT_WHEEL_BUTTONS:
       # 2026 Palisade (LX3): the button fields of CRUISE_BUTTONS_ALT (0x1AA) never move. The wheel buttons are a
-      # button-ID byte in WHEEL_BUTTONS_ALT (0x10B, 25 Hz): RES+ and SET- stepped the cluster set speed and the
-      # main button engaged SCC on route 69fb86b6677ce882/00000008--c7bfd877d8. RES and SET together (0x03) is an
-      # unidentified button (gap or cancel) and is deliberately treated as no press until it is confirmed.
+      # button-ID byte in WHEEL_BUTTONS_ALT (0x10B, 25 Hz) carrying the same codes as CRUISE_BUTTONS elsewhere: 1 RES,
+      # 2 SET, 3 gap, 4 the speed knob pushed in, plus 8 cruise main and 0x80 LFA. RES+ and SET- stepped the cluster
+      # set speed and the main button engaged SCC on route 69fb86b6677ce882/00000008--c7bfd877d8.
+      # The knob (0x04) is Buttons.CANCEL, the pause/resume button: pushed while ACC is in standby it re-engages at the
+      # stored set speed, where RES+ re-engages at the current speed (route .../00000104, 77 mph stored, resumed at 73
+      # with RES+ against the stored 30 kept by the knob). It has to be decoded for recent_button_interaction(), or the
+      # PCM enable is blocked and openpilot sits in lateral-only while the car cruises (same route, two resumes, then
+      # cruiseMismatch 6 s later and 25 s of blocked cancel frames). Hyundai never raises buttonCancel from it
+      # (allow_button_cancel is False for the brand), so it cannot disengage openpilot.
       res_btns = cp.vl_all["WHEEL_BUTTONS_ALT"]["RES_ACCEL_BTN"]
       set_btns = cp.vl_all["WHEEL_BUTTONS_ALT"]["SET_DECEL_BTN"]
-      self.cruise_buttons.extend(Buttons.RES_ACCEL if res and not set_ else Buttons.SET_DECEL if set_ and not res else Buttons.NONE
-                                 for res, set_ in zip(res_btns, set_btns, strict=True))
+      cancel_btns = cp.vl_all["WHEEL_BUTTONS_ALT"]["CANCEL_BTN"]
+      self.cruise_buttons.extend(Buttons.CANCEL if cancel else
+                                 Buttons.RES_ACCEL if res and not set_ else
+                                 Buttons.SET_DECEL if set_ and not res else Buttons.NONE
+                                 for res, set_, cancel in zip(res_btns, set_btns, cancel_btns, strict=True))
       self.main_buttons.extend(cp.vl_all["WHEEL_BUTTONS_ALT"]["MAIN_BTN"])
       self.buttons_counter = cp.vl["WHEEL_BUTTONS_ALT"]["COUNTER"]
     else:

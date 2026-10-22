@@ -417,6 +417,7 @@ BO_ 267 WHEEL_BUTTONS_ALT: 16 XXX
  SG_ COUNTER : 16|8@1+ (1,0) [0|255] "" XXX
  SG_ RES_ACCEL_BTN : 80|1@1+ (1,0) [0|1] "" XXX
  SG_ SET_DECEL_BTN : 81|1@1+ (1,0) [0|1] "" XXX
+ SG_ CANCEL_BTN : 82|1@1+ (1,0) [0|1] "" XXX
  SG_ MAIN_BTN : 83|1@1+ (1,0) [0|1] "" XXX
  SG_ LFA_BTN : 87|1@1+ (1,0) [0|1] "" XXX
 

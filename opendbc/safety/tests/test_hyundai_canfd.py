@@ -737,8 +737,8 @@ class TestHyundaiCanfdLKASteeringAltAngleHalfRateCounters(TestHyundaiCanfdLKASte
 class TestHyundaiCanfdLKASteeringAltAngleWheelButtons(TestHyundaiCanfdLKASteeringAltAngleHalfRateCounters):
   """
     2026 Palisade (LX3): as above, plus the buttons come from WHEEL_BUTTONS_ALT (0x10B, 25 Hz, checksum, +2 counter)
-    as a button-ID byte (RES 0x01, SET 0x02, main 0x08, LFA 0x80). The 0x1AA button fields are ignored and 0x1AA
-    stays RX-checked for liveness only. The 0x03 code (RES and SET bits together) is not mapped to any button.
+    as a button-ID byte (RES 0x01, SET 0x02, gap 0x03, knob/CANCEL 0x04, main 0x08, LFA 0x80). The 0x1AA button fields
+    are ignored and 0x1AA stays RX-checked for liveness only. The gap code (0x03) is not mapped to any button.
   """
 
   SAFETY_PARAM_SP = HyundaiSafetyFlagsSP.CANFD_HALF_RATE_COUNTERS | HyundaiSafetyFlagsSP.CANFD_ALT_WHEEL_BUTTONS
@@ -750,10 +750,11 @@ class TestHyundaiCanfdLKASteeringAltAngleWheelButtons(TestHyundaiCanfdLKASteerin
     return self.packer.make_can_msg_safety("WHEEL_BUTTONS_ALT", self.PT_BUS, values)
 
   def _button_msg(self, buttons, main_button=0, bus=None):
-    # only RES, SET and main have a known code; anything else (incl. CANCEL) has none and is sent as no button
+    # RES, SET, the knob (CANCEL) and main have codes; anything else has none and is sent as no button
     values = {
       "RES_ACCEL_BTN": 1 if buttons == Buttons.RESUME else 0,
       "SET_DECEL_BTN": 1 if buttons == Buttons.SET else 0,
+      "CANCEL_BTN": 1 if buttons == Buttons.CANCEL else 0,
       "MAIN_BTN": main_button,
     }
     return self._wheel_buttons_msg(values)
@@ -788,7 +789,7 @@ class TestHyundaiCanfdLKASteeringAltAngleWheelButtons(TestHyundaiCanfdLKASteerin
       self._rx(self._button_msg(Buttons.NONE))
 
   def test_enable_control_allowed_from_cruise(self):
-    # on this car only RES, SET and main are decodable; every other code must not count as a recent press
+    # RES, SET, the knob and main are decodable; every other code must not count as a recent press
     for main_button in (0, 1):
       for btn in range(8):
         self._reset_buttons()
@@ -796,11 +797,30 @@ class TestHyundaiCanfdLKASteeringAltAngleWheelButtons(TestHyundaiCanfdLKASteerin
         self.assertFalse(self.safety.get_controls_allowed())
         self._rx(self._button_msg(btn, main_button=main_button))
         self._rx(self._pcm_status_msg(True))
-        controls_allowed = btn in (Buttons.RESUME, Buttons.SET) or bool(main_button)
+        controls_allowed = btn in (Buttons.RESUME, Buttons.SET, Buttons.CANCEL) or bool(main_button)
         self.assertEqual(controls_allowed, self.safety.get_controls_allowed(), (btn, main_button))
 
-  def test_gap_or_cancel_code_ignored(self):
-    # 0x03 (RES and SET bits together) is unidentified and must not enable
+  def test_knob_resume_allows_controls(self):
+    # route 69fb86b6677ce882/00000104: the driver pushes the speed knob in and the car re-engages at the stored
+    # speed. Without this code decoded, controls were never allowed and openpilot sat in lateral-only.
+    self._reset_buttons()
+    self._rx(self._pcm_status_msg(False))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._wheel_buttons_msg({"CANCEL_BTN": 1}))
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_knob_code_cannot_be_injected(self):
+    # the knob code grants a button interaction, so it must stay untransmittable whatever the state
+    for controls_allowed in (True, False):
+      for cruise_engaged in (True, False):
+        self.safety.set_controls_allowed(controls_allowed)
+        self._rx(self._pcm_status_msg(cruise_engaged))
+        msg = self._wheel_buttons_msg({"CANCEL_BTN": 1})
+        self.assertFalse(self._tx(msg), (controls_allowed, cruise_engaged))
+
+  def test_gap_code_ignored(self):
+    # 0x03 (RES and SET bits together) is the gap button and must not enable
     self._reset_buttons()
     self._rx(self._pcm_status_msg(False))
     self._rx(self._wheel_buttons_msg({"RES_ACCEL_BTN": 1, "SET_DECEL_BTN": 1}))
