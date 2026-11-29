@@ -58,14 +58,21 @@ def compute_torque_reduction_gain(steering_torque, v_ego, lat_active, last_gain,
     bp2 = np.interp(v_ego, [2, 11], [125, 150])
     if fast_handoff:
       # HyundaiFlags.CANFD_FAST_OVERRIDE_HANDOFF (2026 Palisade LX3): same ceiling/shelf/floor and the same nudge
-      # region (bp1/bp2), but the drop from the shelf starts just above the 175-unit steerOverride threshold and
-      # reaches the floor by 240-360 units instead of 400-700 (bp3 stays >= 180 at every speed). On route 69fb86b6677ce882/00000011--6f004f6f07
+      # region (bp1/bp2), but the drop from the shelf starts just above the steerOverride threshold and reaches the
+      # floor well before the stock 400-700 units (first tune: bp3 180-200, bp4 240-360). On route 69fb86b6677ce882/00000011--6f004f6f07
       # the driver's overrides peaked at 300-470 units while the stock curve still left the gain at 0.25-0.40,
       # which felt stiff; hands-off torque on that drive stayed below ~190 units (p99), so the shelf is untouched
       # for resting hands. Cost: torque spikes above ~200 (rough road) now cut authority sooner and the recovery
       # ramp (+0.004/frame) is unchanged, so a brief spike costs up to ~0.5 s of reduced assist.
-      bp3 = np.interp(v_ego, [2, 11], [180, 200])
-      bp4 = np.interp(v_ego, [2, 22], [240, 360])
+      # Retuned after route 69fb86b6677ce882/0000020f--b70c2d26da (was bp3 180-200, bp4 240-360): that curve reached
+      # the floor so early that openpilot held 10 % authority for 75 % of the time above 2 m/s^2 of lateral
+      # acceleration, so the driver ended up steering every real curve alone. The drop now starts just above the
+      # LX3's 200-unit steerOverride threshold and reaches the floor by 290-420 units, roughly a fifth later, still
+      # well short of the stock 400-700. Floor, shelf, ceiling and ramp rates are unchanged.
+      # bp3 is capped at the stock breakpoint, which is lower below ~11 mph, so this curve is never stiffer than the
+      # one every other angle-steering car uses.
+      bp3 = min(np.interp(v_ego, [2, 11], [205, 225]), np.interp(v_ego, [2, 11], [175, 275]))
+      bp4 = np.interp(v_ego, [2, 22], [290, 420])
     else:
       bp3 = np.interp(v_ego, [2, 11], [175, 275])
       bp4 = np.interp(v_ego, [2, 22], [400, 700])

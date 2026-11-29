@@ -1,7 +1,8 @@
 import unittest
 
 from opendbc.car.hyundai.carcontroller import compute_torque_reduction_gain
-from opendbc.car.hyundai.values import CAR, HyundaiFlags
+from opendbc.car.hyundai.interface import CarInterface
+from opendbc.car.hyundai.values import CAR, CarControllerParams, HyundaiFlags
 from opendbc.car.values import PLATFORMS
 
 
@@ -61,6 +62,33 @@ class TestTorqueReductionGain(unittest.TestCase):
       self.assertAlmostEqual(converged_gain(1000, v, True), 0.10, delta=0.01, msg=f"v {v}")
     self.assertAlmostEqual(converged_gain(1000, 22.0, False), 0.30, delta=0.01)
     self.assertAlmostEqual(converged_gain(1000, 2.0, False), 0.10, delta=0.01)
+
+  def test_fast_handoff_curve_points(self):
+    # regression points for the LX3 curve after the 2026-11-29 retune (bp3 205-225, bp4 290-420), at 60 mph
+    v = 60 / 2.237
+    for torque, expected in ((0, 0.85), (150, 0.60), (200, 0.60), (225, 0.60), (250, 0.536), (300, 0.408), (350, 0.28), (420, 0.10), (600, 0.10)):
+      self.assertAlmostEqual(converged_gain(torque, v, True), expected, delta=0.01, msg=f"torque {torque}")
+
+  def test_fast_handoff_never_stiffer_than_stock(self):
+    # the LX3 curve must hand over at least as readily as the curve every other angle-steering car uses
+    for v in (2.0, 5.0, self.V_23MPH, 20.0, 30.0):
+      for torque in range(0, 900, 25):
+        self.assertLessEqual(converged_gain(torque, v, True), converged_gain(torque, v, False) + 0.005, msg=f"v {v} torque {torque}")
+
+  def test_fast_handoff_shelf_holds_to_override_threshold(self):
+    # nothing is given up between the nudge region and the LX3's steerOverride threshold, from 11 mph up (below that
+    # the stock breakpoint is lower and the curve follows it)
+    lx3 = CarControllerParams(CarInterface.get_non_essential_params(CAR.HYUNDAI_PALISADE_LX3))
+    self.assertEqual(lx3.STEER_THRESHOLD, 200)
+    for v in (5.0, self.V_23MPH, 20.0, 30.0):
+      self.assertAlmostEqual(converged_gain(lx3.STEER_THRESHOLD, v, True), converged_gain(150, v, True), delta=0.005, msg=f"v {v}")
+
+  def test_override_threshold_only_raised_on_lx3(self):
+    for platform in PLATFORMS:
+      if platform.startswith(("HYUNDAI", "KIA", "GENESIS")):
+        CP = CarInterface.get_non_essential_params(platform)
+        if CP.flags & HyundaiFlags.CANFD_ANGLE_STEERING and platform != CAR.HYUNDAI_PALISADE_LX3:
+          self.assertEqual(CarControllerParams(CP).STEER_THRESHOLD, 175, platform)
 
   def test_inactive_is_zero(self):
     self.assertEqual(compute_torque_reduction_gain(400, self.V_23MPH, False, 0.0, fast_handoff=True), 0.0)

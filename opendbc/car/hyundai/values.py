@@ -53,6 +53,11 @@ class CarControllerParams:
 
     if CP.flags & HyundaiFlags.CANFD_ANGLE_STEERING:
        self.STEER_THRESHOLD = 175
+       if CP.flags & HyundaiFlags.CANFD_FAST_OVERRIDE_HANDOFF:
+         # 2026 Palisade LX3: 175 flagged steeringPressed on 589 episodes in 110 lateral-active minutes on route
+         # 69fb86b6677ce882/0000020f--b70c2d26da, 13 % of them peaking at or below 200 units for a median 0.03 s
+         # (a hand resting on the wheel, not an override). 200 drops those; a deliberate turn peaks at 300-600.
+         self.STEER_THRESHOLD = 200
 
     # To determine the limit for your car, find the maximum value that the stock LKAS will request.
     # If the max stock LKAS request is <384, add your car to this list.

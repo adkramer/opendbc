@@ -704,7 +704,7 @@ descriptions in the sections above.**
 | stuck icon | three attempts then back off, with "Stock HDA active / Cancel cruise to override" |
 | relay watchdog | unchanged, still the backstop |
 | cruise-main on | engages cruise and lateral together, governed by the general MADS main-cruise setting like any other car |
-| cruise-main off | turns cruise off and leaves lateral engaged |
+| cruise-main off | turns cruise **and lateral** off (changed 2026-11-29, see the `0000020f` section at the end) |
 | LFA button | engages and disengages lateral, never touches cruise |
 | brake cancel | leaves lateral engaged, which was already true before any of this |
 | LFA status masking | fixed on: `LKA_RcgSta` 0 and `LKA_SysIndReq` 1 while active, gated on the platform flag |
@@ -770,3 +770,86 @@ bit 82 in the panda's 0x10B branch behind the existing alt-wheel-buttons flag. `
 CANCEL, and `allow_button_cancel` is False for Hyundai, so the press clears the enable block without ever raising
 `buttonCancel`. The code stays untransmittable by design, since the panda treats it as proof of a user press; there is
 a test for that.
+
+## Cruise-main off drops lateral; HDA arms per ACC session (`0000020f--b70c2d26da`, 2026-11-27)
+
+First long drive on sunnypilot `8e4d4e1478` / opendbc `0fe68654`: 167 minutes, 75 miles, all 167 rlogs. **This section
+supersedes the "cruise-main off leaves lateral engaged" rows above and the "one pulse per drive" conclusion from
+route `0000009b`.**
+
+**Cruise-main off was never safe to keep lateral through.** openpilot's MADS kept lateral engaged on this platform,
+but the panda exits lateral on every falling edge of ACC main (`MADS_DISENGAGE_REASON_ACC_MAIN_OFF` in
+`safety/sunnypilot/mads.h`, unconditional). The path had not been driven before; on this route it happened on 5 of 5
+main-off presses:
+
+| main off | speed | 0x110 frames blocked | first alert | after |
+|---|---|---|---|---|
+| 2307.37 s | 52 mph | 84 | relay watchdog fault at +0.90 s | 5 s fault latch |
+| 2315.83 s | 52 mph | 85 | watchdog at +0.88 s | `controlsMismatchLateral` at +2.07 s |
+| 2601.96 s | 12 mph | 85 | watchdog at +0.91 s | driver switched lateral off |
+| 2735.80 s | 5 mph | 84 | watchdog at +0.90 s | `controlsMismatchLateral` at +2.12 s |
+| 6503.15 s | 58 mph, in a curve | 208 | none until `controlsMismatchLateral` at +2.15 s | wheel unwound -11.9 to -1.7 deg in 0.2 s, driver caught it at 775 torque units |
+
+In the last one the driver's own torque put the watchdog in its override grace, so nothing alerted for 2 s.
+**Fix (sunnypilot):** the platform exception in `mads.py` is removed, so cruise-main off raises `lkasDisable` like on
+every other car and both sides drop lateral together. The LFA button still toggles lateral without touching cruise,
+and a brake cancel still leaves lateral engaged. openpilot's own cancel is a spoofed 0x08, i.e. a main-off, so a
+cancel that the panda passes now also drops lateral cleanly instead of producing the same mismatch.
+
+**HDA arms once per ACC session, not once per drive.** The ADRV lit `HDA_ICON` within 0.1 s of 10 of the 14 ACC
+engagements (the other four were on roads it does not flag) and never again inside a session, the longest being 22
+minutes. Auto-suppress pulsed 0.09-0.11 s after the icon and the icon was dark at 0.24-0.26 s, 9 of 9 with MADS
+enabled. The tenth (2318.01 s) came 0.1 s after a mismatch had disabled MADS: no pulse, and the stock lane centering
+steered for 4.25 s at up to 0.35 gain until the driver's LFA press took it back. From 3217 s on `LFA_ICON` only reached
+state 1 before the pulse and cleared in 0.3 s rather than 1.3 s; the pulse worked there too.
+
+**Knob resume verified, 4 of 4** (3262.18, 4263.45, 6288.25, 8169.73 s): stored set speed kept (25, 75, 75, 70),
+openpilot enabled on the frame `cruiseState.enabled` rose, panda `controls_allowed` 0.01-0.07 s later, no
+`cruiseMismatch`, no cancel frames.
+
+**Panda blocks, by rejected echo (src 192 + bus):** 564 x 0x110 (546 from the five main-off presses, 18 at the
+safety-mode switch and shutdown), 60 x 0x10B (ten cancel bursts at 2313.4-2315.8 s while `controls_allowed` was
+false), 4 x 0x362 at startup and shutdown. None from the knob.
+
+Still open from this drive: the relay watchdog's 5 s latch refuses every press inside it; ACC engaging on the main
+press while that latch is up leaves the car cruising without openpilot; auto-suppress does not fire when HDA arms
+while MADS is disabled.
+
+## Override retune after `0000020f` (2026-11-29)
+
+Driver report: openpilot gives up too easily with a light hand on the wheel in curves, and feels like it could take
+sharper curves. Both are the torque-reduction curve, not the angle limits. On route `0000020f` (110 lateral-active
+minutes above 11 mph):
+
+| lateral acceleration | time | driver torque p50 / p90 | `steeringPressed` | gain below 0.3 |
+|---|---|---|---|---|
+| 0-0.5 m/s^2 | 5321 s | 39 / 100 | 5.8 % | 4.7 % |
+| 0.5-1.0 | 670 s | 43 / 317 | 16.6 % | 15.5 % |
+| 1.0-1.5 | 317 s | 70 / 480 | 33.7 % | 32.5 % |
+| 1.5-2.0 | 182 s | 141 / 551 | 48.3 % | 47.3 % |
+| above 2.0 | 122 s | 543 / 711 | 76.9 % | 75.0 % |
+
+So in the curves that matter the first fast-handoff tune had openpilot at its 10 % floor most of the time and the
+driver steering alone. The angle limits were not in play: the command was within 2 % of the lateral-acceleration
+limit 0.6 % of the time, the desired path asked for more than the limit for 0.4 s in the whole drive, and the rate
+limit was above 95 % used for 3.1 s (p99 usage 31-58 % by speed band).
+
+**Changed (LX3 only, both behind `CANFD_FAST_OVERRIDE_HANDOFF`):**
+
+| | before | after | stock (other angle cars) |
+|---|---|---|---|
+| `STEER_THRESHOLD` (`steeringPressed`) | 175 | **200** | 175 |
+| bp3, where the gain leaves the shelf (4.5 / 25+ mph) | 180 / 200 | **175 / 225** (never above stock) | 175 / 275 |
+| bp4, where it reaches the floor (4.5 / 49+ mph) | 240 / 360 | **290 / 420** | 400 / 700 |
+| floor, shelf, ceiling, ramp rates | 0.10, 0.45-0.60, 0.85, -0.014 / +0.004 per frame | unchanged | floor 0.10-0.30 |
+
+Gain at 65 mph, before to after (stock): 225 units 0.52 to 0.60 (0.60); 250: 0.44 to 0.54 (0.60); 300: 0.29 to 0.41
+(0.58); 350: 0.13 to 0.28 (0.55); 400: 0.10 to 0.15 (0.51); 450 and up: 0.10 (0.48). To walk it back, restore bp3
+180/200 and bp4 240/360 in `compute_torque_reduction_gain` and drop the LX3 line under `STEER_THRESHOLD` in
+`values.py`.
+
+**Not changed: the angle limits.** `MAX_LATERAL_ACCEL` is already ISO 11270's 3.0 m/s^2 plus the 0.59 m/s^2
+road-bank tolerance, the same constant in `car/lateral.py` and the panda's `safety/lateral.h` for every angle-steering
+car, so there is no headroom to give. `MAX_LATERAL_JERK` is 3.0 (+0.59) against ISO's 5.0, but it is that same shared
+panda constant and this drive never needed it. `MAX_ANGLE_RATE` (5 deg/frame) only binds below 10 mph and
+`STEER_ANGLE_MAX` (360) never binds.
