@@ -9,6 +9,7 @@ from opendbc.car.hyundai.carstate import CarState
 from opendbc.car.hyundai.radar_interface import RadarInterface
 
 from opendbc.sunnypilot.car.hyundai.escc import ESCC_MSG
+from opendbc.sunnypilot.car.hyundai.lfa_alt import LFA_ALT_MSG, lfa_alt_steering
 from opendbc.sunnypilot.car.hyundai.longitudinal.helpers import get_longitudinal_tune
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP, ANGLE_STEERING_MODEL_BY_CAR, encode_angle_model_id
 
@@ -46,11 +47,8 @@ class CarInterface(CarInterfaceBase):
         # this needs to be figured out for cars without an ADAS ECU
         ret.alphaLongitudinalAvailable = False
 
-      # no longitudinal for all lka_steering angle steering
-      if lka_steering and ret.flags & HyundaiFlags.CANFD_ANGLE_STEERING:
-        ret.alphaLongitudinalAvailable = False
-
-      ret.enableBsm = 0x1ba in fingerprint[CAN.ECAN]
+      if 0x1ba in fingerprint[CAN.ECAN]:
+        ret.flags |= HyundaiFlags.HAS_BSM.value
 
       # Check if the car is hybrid. Only HEV/PHEV cars have 0xFA on E-CAN.
       if 0xFA in fingerprint[CAN.ECAN]:
@@ -89,14 +87,12 @@ class CarInterface(CarInterfaceBase):
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_ALT_BUTTONS.value
       if ret.flags & HyundaiFlags.CANFD_CAMERA_SCC:
         ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CAMERA_SCC.value
-      if ret.flags & HyundaiFlags.CANFD_ANGLE_STEERING:
-        ret.steerControlType = structs.CarParams.SteerControlType.angle
-        ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_ANGLE_STEERING.value
 
     else:
       # Shared configuration for non CAN-FD cars
       ret.alphaLongitudinalAvailable = not (ret.flags & (HyundaiFlags.LEGACY | HyundaiFlags.UNSUPPORTED_LONGITUDINAL))
-      ret.enableBsm = 0x58b in fingerprint[0]
+      if 0x58b in fingerprint[0]:
+        ret.flags |= HyundaiFlags.HAS_BSM.value
 
       # Send LFA message on cars with HDA
       if 0x485 in fingerprint[2]:
@@ -124,9 +120,7 @@ class CarInterface(CarInterfaceBase):
     ret.centerToFront = ret.wheelbase * 0.4
     ret.steerActuatorDelay = 0.1
     ret.steerLimitTimer = 0.4
-
-    if not (ret.flags & HyundaiFlags.CANFD_ANGLE_STEERING):
-      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
+    CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     if ret.flags & HyundaiFlags.ALT_LIMITS:
       ret.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.ALT_LIMITS.value
@@ -177,6 +171,22 @@ class CarInterface(CarInterfaceBase):
     lka_steering = 0x50 in fingerprint[cam_can] or 0x110 in fingerprint[cam_can]
     CAN = CanBus(None, fingerprint, lka_steering)
 
+    if candidate in ANGLE_STEERING_MODEL_BY_CAR or \
+       (stock_cp.flags & HyundaiFlags.CANFD and any(LFA_ALT_MSG in fingerprint[b] for b in (CAN.ECAN, CAN.ACAN, CAN.CAM))):
+      ret.flags |= HyundaiFlagsSP.CANFD_ANGLE_STEERING.value
+
+    if ret.flags & HyundaiFlagsSP.CANFD_ANGLE_STEERING:
+      stock_cp.steerControlType = structs.CarParams.SteerControlType.angle
+      stock_cp.lateralTuning.init('pid')
+      ret.safetyParam |= HyundaiSafetyFlagsSP.CANFD_ANGLE_STEERING | encode_angle_model_id(ANGLE_STEERING_MODEL_BY_CAR.get(candidate, 0))
+
+      # no longitudinal for all lka_steering angle steering
+      if lka_steering:
+        stock_cp.alphaLongitudinalAvailable = False
+        stock_cp.openpilotLongitudinalControl = False
+        stock_cp.pcmCruise = True
+        stock_cp.safetyConfigs[-1].safetyParam &= ~HyundaiSafetyFlags.LONG.value
+
     if not stock_cp.flags & HyundaiFlags.CANFD:
       # TODO-SP: add route with ESCC message for process replay
       if ESCC_MSG in fingerprint[0]:
@@ -195,20 +205,12 @@ class CarInterface(CarInterfaceBase):
     if stock_cp.flags & HyundaiFlags.ALT_LIMITS_2:
       stock_cp.dashcamOnly = False
 
-    if ret.flags & HyundaiFlagsSP.NON_SCC:
-      stock_cp.alphaLongitudinalAvailable = False
-      stock_cp.openpilotLongitudinalControl = False
-      stock_cp.pcmCruise = True
-      ret.safetyParam |= HyundaiSafetyFlagsSP.NON_SCC
-
-    # untested non-SCC platforms, need user validations
-    if stock_cp.carFingerprint in (CAR.HYUNDAI_BAYON_1ST_GEN_NON_SCC, CAR.KIA_FORTE_2021_NON_SCC,
-                                   CAR.KIA_SELTOS_2023_NON_SCC, CAR.GENESIS_G70_2021_NON_SCC):
-      stock_cp.dashcamOnly = True
-
     if stock_cp.flags & HyundaiFlags.CANFD:
       if 0x1fa in fingerprint[CAN.ECAN]:
         ret.flags |= HyundaiFlagsSP.SPEED_LIMIT_AVAILABLE.value
+
+      if any(0x161 in fingerprint[b] and 0x162 in fingerprint[b] for b in (CAN.ECAN, CAN.CAM)):
+        ret.flags |= HyundaiFlagsSP.CCNC.value
     else:
       # Detect smartMDPS, which bypasses EPS low-speed lockout, allowing sunnypilot to send steering commands down to 0
       if 0x2AA in fingerprint[0]:
@@ -221,17 +223,41 @@ class CarInterface(CarInterfaceBase):
       if 0x53E in fingerprint[2]:
         ret.flags |= HyundaiFlagsSP.HAS_LKAS12.value
 
+    if ret.flags & HyundaiFlagsSP.CCNC and not lka_steering:
+      ret.safetyParam |= HyundaiSafetyFlagsSP.CCNC
+
+    if lfa_alt_steering(stock_cp, ret, fingerprint, CAN.CAM):
+      ret.flags |= HyundaiFlagsSP.CANFD_LFA_ALT_STEER.value
+      ret.safetyParam |= HyundaiSafetyFlagsSP.CANFD_LFA_ALT_STEER
+
+    if ret.flags & HyundaiFlagsSP.CCNC and lka_steering:
+      # this needs to be figured out for ccNC cars with an ADAS Driving ECU
+      stock_cp.alphaLongitudinalAvailable = False
+      stock_cp.openpilotLongitudinalControl = False
+      stock_cp.pcmCruise = True
+      stock_cp.safetyConfigs[-1].safetyParam &= ~HyundaiSafetyFlags.LONG.value
+
+      if 0x1cf not in fingerprint[CAN.ECAN]:
+        stock_cp.flags |= HyundaiFlags.CANFD_ALT_BUTTONS.value
+        stock_cp.safetyConfigs[-1].safetyParam |= HyundaiSafetyFlags.CANFD_ALT_BUTTONS.value
+
+    if ret.flags & HyundaiFlagsSP.NON_SCC:
+      stock_cp.alphaLongitudinalAvailable = False
+      stock_cp.openpilotLongitudinalControl = False
+      stock_cp.pcmCruise = True
+      ret.safetyParam |= HyundaiSafetyFlagsSP.NON_SCC
+
+    # untested non-SCC platforms, need user validations
+    if stock_cp.carFingerprint in (CAR.HYUNDAI_BAYON_1ST_GEN_NON_SCC, CAR.KIA_FORTE_2021_NON_SCC,
+                                   CAR.KIA_SELTOS_2023_NON_SCC, CAR.GENESIS_G70_2021_NON_SCC):
+      stock_cp.dashcamOnly = True
+
     ret.intelligentCruiseButtonManagementAvailable = not (stock_cp.flags & HyundaiFlags.CANFD_ALT_BUTTONS)
 
     # 2026 Palisade (LX3): the ADRV takes over lateral (substitutes its own LFA_ALT 0xCB) while stock ACC is engaged.
     # See HyundaiFlagsSP.CANFD_ADRV_LATERAL_TAKEOVER and LX3_FINDINGS.md.
     if candidate == CAR.HYUNDAI_PALISADE_LX3:
       ret.flags |= HyundaiFlagsSP.CANFD_ADRV_LATERAL_TAKEOVER.value
-
-    # Encode angle steering vehicle model ID so the panda can use per-vehicle physics
-    if stock_cp.flags & HyundaiFlags.CANFD_ANGLE_STEERING:
-      angle_model_id = ANGLE_STEERING_MODEL_BY_CAR.get(candidate, 0)
-      ret.safetyParam |= encode_angle_model_id(angle_model_id)
 
     # panda expects the +2 ACCELERATOR_BRAKE_ALT counter on these cars (see hyundai_canfd.h)
     if stock_cp.flags & HyundaiFlags.CANFD_HALF_RATE_COUNTERS:

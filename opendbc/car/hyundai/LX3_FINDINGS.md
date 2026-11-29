@@ -853,3 +853,34 @@ road-bank tolerance, the same constant in `car/lateral.py` and the panda's `safe
 car, so there is no headroom to give. `MAX_LATERAL_JERK` is 3.0 (+0.59) against ISO's 5.0, but it is that same shared
 panda constant and this drive never needed it. `MAX_ANGLE_RATE` (5 deg/frame) only binds below 10 mph and
 `STEER_ANGLE_MAX` (360) never binds.
+
+## Port onto upstream's restructured angle steering (merge of `hkg-angle-steering-2025`, 2026-11-29)
+
+Upstream moved on by 304 commits since this branch forked (2026-08-25) and restructured how Hyundai angle steering is
+described and how the panda safety code is laid out. The LX3 work was ported onto the new layout, not just merged:
+
+| | before | now |
+|---|---|---|
+| angle steering | platform flag `HyundaiFlags.CANFD_ANGLE_STEERING`, panda param 1024 | membership in `ANGLE_STEERING_MODEL_BY_CAR` sets `HyundaiFlagsSP.CANFD_ANGLE_STEERING` and panda SP param 128 |
+| angle model id (LX3 = 11) | SP safety param bits 4-7 | bits 11-14 |
+| `HyundaiFlagsSP.CANFD_ADRV_LATERAL_TAKEOVER` | `2 ** 11` | `2 ** 12` (upstream took 11 for `CCNC`) |
+| LX3 panda params | 1200 / SP 946 | 176 / SP 23424 (128 angle, 256 half-rate counters, 512 wheel buttons, model 11 << 11) |
+| `CarSpecs` | `mass=` | no mass (upstream removed it; the panda's per-model slip factor is unchanged) |
+| safety state | file-scope statics | `safety_setup.hyundai_canfd_alt_wheel_buttons` in `SafetySetup` |
+| `CanMsgCheck.counter_step` | `uint8_t` | 8-bit bit-field, same meaning (0 = step of 1) |
+
+Three things that are new behavior rather than relocation:
+
+- upstream now detects the LX3 as a ccNC car (0x161 and 0x162 are on its bus). For ccNC cars with LKA steering and
+  alt buttons upstream sends cancel and resume on `CRUISE_BUTTONS_ALT` (0x1AA). That path is switched off for the LX3
+  (`ccnc_lka_alt_buttons` excludes `CANFD_ALT_WHEEL_BUTTONS`): those fields are dead on this car and 0x1AA is not in
+  its panda TX list. Cancel and resume stay on 0x10B.
+- the panda's LX3 RX and TX selection was restructured so every branch is reachable (upstream requires 100 % branch
+  coverage). The half-rate-only configuration (no wheel-button flag, never used on a car) now gets upstream's normal
+  alt-buttons TX list; the full LX3 configuration is unchanged: 0x110, 0x362, 0x1CF and 0x10B, never 0x1AA.
+- the 16-byte checksum XOR in `hyundai_common_canfd_compute_checksum` is its own `if`, for MISRA 15.7.
+
+Verified by replaying route `0000020f` through the code before and after the merge: 20 segments through the car
+interface gave identical `carState` (112,589 frames) and identical CAN output (117,771 control frames); 25 segments
+through the panda safety code gave identical verdicts on 176,769 transmitted frames and identical `controls_allowed`
+and lateral transitions. Safety tests pass with 100 % line and branch coverage, MISRA clean. Not road-tested.

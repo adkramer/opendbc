@@ -2,7 +2,8 @@ import numpy as np
 from opendbc.car import CanBusBase
 from opendbc.car.crc import CRC16_XMODEM
 from opendbc.car.hyundai.values import HyundaiFlags, Buttons
-from opendbc.sunnypilot.car.hyundai.lead_data_ext import CanFdLeadData
+from opendbc.sunnypilot.car.hyundai.lead_data_ext import LeadData
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
 
 class CanBus(CanBusBase):
@@ -36,7 +37,7 @@ class CanBus(CanBusBase):
     return self._cam
 
 
-def create_steering_messages(packer, CP, CAN, enabled, lat_active, apply_torque, apply_angle, lkas_icon, hide_lfa_status=False,
+def create_steering_messages(packer, CP, CP_SP, CAN, enabled, lat_active, apply_torque, apply_angle, lkas_icon, hide_lfa_status=False,
                              lfa_off_when_inactive=False, lfa_button=False):
   values = {
     "LKA_OptUsmSta": 2,
@@ -50,7 +51,7 @@ def create_steering_messages(packer, CP, CAN, enabled, lat_active, apply_torque,
   }
 
   # Angle control doesn't support using LFA yet
-  if CP.flags & HyundaiFlags.CANFD_ANGLE_STEERING:
+  if CP_SP.flags & HyundaiFlagsSP.CANFD_ANGLE_STEERING:
     # LKAS messages take priority over LFA messages on HDA2.
     values |= {
       "LKA_OptUsmSta": 0,  # TODO: not used by the stock system
@@ -178,7 +179,7 @@ def create_lfahda_cluster(packer, CAN, enabled, lfa_icon):
 
 
 def create_acc_control(packer, CAN, enabled, accel_last, accel, stopping, gas_override, set_speed, hud_control,
-                       lead_data: CanFdLeadData, main_cruise_enabled, tuning):
+                       lead_data: LeadData, main_cruise_enabled, tuning):
   jerk = 5
   jn = jerk / 50
   if not enabled or gas_override:

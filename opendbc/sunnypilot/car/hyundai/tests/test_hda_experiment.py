@@ -6,14 +6,22 @@ from opendbc.car import Bus, structs
 from opendbc.car.hyundai import hyundaicanfd
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import CAR, DBC, HyundaiFlags, Buttons
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
 
 def make_cp():
   CP = structs.CarParams()
   CP.carFingerprint = CAR.HYUNDAI_PALISADE_LX3
-  CP.flags = (HyundaiFlags.CANFD | HyundaiFlags.CANFD_ANGLE_STEERING | HyundaiFlags.CANFD_LKA_STEER_MSG |
+  CP.flags = (HyundaiFlags.CANFD | HyundaiFlags.CANFD_LKA_STEER_MSG |
               HyundaiFlags.CANFD_LKA_STEER_MSG_ALT | HyundaiFlags.CANFD_ALT_BUTTONS).value
   return CP
+
+
+def make_cp_sp():
+  # angle steering is a sunnypilot flag since the upstream restructure (set from ANGLE_STEERING_MODEL_BY_CAR)
+  CP_SP = structs.CarParamsSP()
+  CP_SP.flags = (HyundaiFlagsSP.CANFD_ANGLE_STEERING | HyundaiFlagsSP.CANFD_ADRV_LATERAL_TAKEOVER).value
+  return CP_SP
 
 
 def decode(dbc, name, bus, addr, dat):
@@ -25,12 +33,13 @@ def decode(dbc, name, bus, addr, dat):
 class TestHdaSuppressionExperiment(unittest.TestCase):
   def setUp(self):
     self.CP = make_cp()
+    self.CP_SP = make_cp_sp()
     self.dbc = DBC[self.CP.carFingerprint][Bus.pt]
     self.packer = CANPacker(self.dbc)
     self.CAN = CanBus(self.CP, lka_steering=True)
 
   def _lkas(self, hide, lat_active=True, lfa_off=False, lfa_button=False):
-    msgs = hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CAN, True, lat_active, 0.5, 12.3, 2,
+    msgs = hyundaicanfd.create_steering_messages(self.packer, self.CP, self.CP_SP, self.CAN, True, lat_active, 0.5, 12.3, 2,
                                                  hide_lfa_status=hide, lfa_off_when_inactive=lfa_off, lfa_button=lfa_button)
     self.assertEqual(len(msgs), 1)
     addr, dat, bus = msgs[0]
