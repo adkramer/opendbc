@@ -7,6 +7,8 @@ from opendbc.car.carlog import carlog
 from opendbc.car.structs import CarParams, CarParamsT
 from opendbc.car.fingerprints import eliminate_incompatible_cars, all_legacy_fingerprint_cars
 from opendbc.car.fw_versions import ObdCallback, get_fw_versions_ordered, get_present_ecus, match_fw_to_car
+from opendbc.car.hyundai.values import CAR as HYUNDAI
+from opendbc.car.hyundai.recognition_only import CarInterface as RecognitionOnlyCarInterface
 from opendbc.car.mock.values import CAR as MOCK
 from opendbc.car.values import BRANDS
 from opendbc.car.vin import get_vin, is_valid_vin, VIN_UNKNOWN
@@ -39,6 +41,12 @@ def _get_interface_names() -> dict[str, list[str]]:
 # imports from directory opendbc/car/<name>/
 interface_names = _get_interface_names()
 interfaces = load_interfaces(interface_names)
+
+# Firmware-recognized platforms with no validated control port. Bind them to the MOCK/noOutput
+# interface so a fingerprint can never activate an Hyundai car interface or send vehicle commands.
+RECOGNITION_ONLY_PLATFORMS = (str(HYUNDAI.KIA_TELLURIDE_LQ2),)
+for _platform in RECOGNITION_ONLY_PLATFORMS:
+  interfaces[_platform] = RecognitionOnlyCarInterface
 
 
 def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, dict]]:

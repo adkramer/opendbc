@@ -655,6 +655,15 @@ class CAR(Platforms):
     CarSpecs(wheelbase=3.09, steerRatio=14.23),
     flags=HyundaiFlags.CANFD_RADAR_SCC,
   )
+  # 2027 Kia Telluride (LQ2). Distinct from the LX3 Palisade and the 2020-22 Telluride/Palisade.
+  # Recognition-only: identified from the exact firmware in fingerprints.py, but car_helpers.py binds
+  # this platform to the MOCK/noOutput interface, so it never becomes an active car interface and
+  # cannot send vehicle commands. Deliberately no control flags, new DBC, or safety configuration.
+  # Specs are provisional and are not used to control the vehicle.
+  KIA_TELLURIDE_LQ2 = HyundaiPlatformConfig(
+    [HyundaiCarDocs("Kia Telluride 2027", car_parts=CarParts.common([CarHarness.hyundai_n]))],
+    CarSpecs(wheelbase=2.90, steerRatio=15.6 * 1.15),
+  )
 
   # Genesis
   GENESIS_GV60_EV_1ST_GEN = HyundaiCanFDPlatformConfig(

@@ -39,6 +39,9 @@ non_tested_cars = [
   # These are on the 2-bit DAS_steeringControlType firmware, which is dashcam only, need new routes
   TESLA.TESLA_MODEL_X,
 
+  # Recognition-only: firmware fingerprint, deliberately no control route
+  HYUNDAI.KIA_TELLURIDE_LQ2,
+
   # port extensions
   HYUNDAI.HYUNDAI_KONA_EV_NON_SCC,
   HYUNDAI.HYUNDAI_BAYON_1ST_GEN_NON_SCC,

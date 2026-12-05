@@ -485,6 +485,19 @@ FW_VERSIONS = {
       b'\xf1\x00LX3__               1.00 1.01 99110P9200          ',
     ],
   },
+  CAR.KIA_TELLURIDE_LQ2: {
+    # Exact logged fwVersion bytes (F100 prefix and trailing spaces retained). One shared firmware
+    # set covers every observed capture of this platform.
+    (Ecu.fwdCamera, 0x7c4, None): [
+      b'\xf1\x00LQ2 MFC  AT USA LHD 1.00 1.01 99211-P8000 251118',
+    ],
+    (Ecu.fwdRadar, 0x7d0, None): [
+      b'\xf1\x00LQ__ RDR -----      1.00 1.01 99110-P8000         ',
+    ],
+    (Ecu.eps, 0x7d4, None): [
+      b'\xf1\x00LQH MDPS R 1.00 1.02 57700XL000  2631_LQ2aH_RLN102',
+    ],
+  },
   CAR.HYUNDAI_VELOSTER: {
     (Ecu.fwdRadar, 0x7d0, None): [
       b'\xf1\x00JS__ SCC H-CUP      1.00 1.02 95650-J3200         ',
