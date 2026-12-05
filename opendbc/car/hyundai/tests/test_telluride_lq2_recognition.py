@@ -34,6 +34,17 @@ class TestTellurideLQ2Recognition(unittest.TestCase):
     self.assertTrue(exact)
     self.assertEqual(matches, {str(CAR.KIA_TELLURIDE_LQ2)})
 
+  def test_exact_fw_match_without_eps(self):
+    camera, radar, _ = _FW
+    candidate = str(CAR.KIA_TELLURIDE_LQ2)
+    exact, matches = match_fw_to_car([camera, radar], VIN_UNKNOWN, allow_fuzzy=False)
+    self.assertTrue(exact)
+    self.assertEqual(matches, {candidate})
+    for fw in ([camera], [radar], [camera, radar, _car_fw(Ecu.eps, 0x7d4, b"\xf1\x00different")]):
+      with self.subTest(fw=fw):
+        _, matches = match_fw_to_car(fw, VIN_UNKNOWN, allow_fuzzy=False)
+        self.assertNotIn(candidate, matches)
+
   def test_recognition_only_runtime(self):
     candidate = str(CAR.KIA_TELLURIDE_LQ2)
     CarInterface = interfaces[candidate]
