@@ -661,7 +661,7 @@ class CAR(Platforms):
   # cannot send vehicle commands. Deliberately no control flags, new DBC, or safety configuration.
   # Specs are provisional and are not used to control the vehicle.
   KIA_TELLURIDE_LQ2 = HyundaiPlatformConfig(
-    [HyundaiCarDocs("Kia Telluride 2027", car_parts=CarParts.common([CarHarness.hyundai_n]))],
+    [],  # No supported-vehicle listing or harness recommendation until validated.
     CarSpecs(wheelbase=2.90, steerRatio=15.6 * 1.15),
   )
 
