@@ -7,6 +7,8 @@ from opendbc.car.carlog import carlog
 from opendbc.car.structs import CarParams, CarParamsT
 from opendbc.car.fingerprints import eliminate_incompatible_cars, all_legacy_fingerprint_cars
 from opendbc.car.fw_versions import ObdCallback, get_fw_versions_ordered, get_present_ecus, match_fw_to_car
+from opendbc.car.hyundai.values import CAR as HYUNDAI
+from opendbc.car.hyundai.telluride import CarInterface as TellurideCarInterface
 from opendbc.car.mock.values import CAR as MOCK
 from opendbc.car.values import BRANDS
 from opendbc.car.vin import get_vin, is_valid_vin, VIN_UNKNOWN
@@ -39,6 +41,13 @@ def _get_interface_names() -> dict[str, list[str]]:
 # imports from directory opendbc/car/<name>/
 interface_names = _get_interface_names()
 interfaces = load_interfaces(interface_names)
+
+# The Telluride is a normal Hyundai CAN-FD control interface for its exact verified message set.
+# The class itself falls back to dashcamOnly + noOutput for any other LQ2 fingerprint; this map only
+# selects the platform-specific CarState/params, it does not bypass that boundary.
+INTERFACE_OVERRIDES = {str(HYUNDAI.KIA_TELLURIDE_LQ2): TellurideCarInterface}
+for _platform, _interface in INTERFACE_OVERRIDES.items():
+  interfaces[_platform] = _interface
 
 
 def can_fingerprint(can_recv: CanRecvCallable) -> tuple[str | None, dict[int, dict]]:

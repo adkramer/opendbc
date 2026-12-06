@@ -655,6 +655,17 @@ class CAR(Platforms):
     CarSpecs(wheelbase=3.09, steerRatio=14.23),
     flags=HyundaiFlags.CANFD_RADAR_SCC,
   )
+  # 2027 Kia Telluride (LQ2), hybrid, HDA2. It is a CAN-FD, LKA-steering (camera LKAS_ALT 0x110 ->
+  # ADAS ECU -> LFA_ALT 0xCB -> MDPS) car; see opendbc/car/hyundai/telluride.py for the exact
+  # supported message set and the unsupported-configuration boundary.
+  # Specs are provisional (owner/reference figures) and are not measured Telluride values. There is
+  # no LQ2 angle-steering model: the panda applies the existing baseline fallback (model 0), which
+  # is not an LQ2 validation or a proven limit for this car.
+  KIA_TELLURIDE_LQ2 = HyundaiCanFDPlatformConfig(
+    [],  # No supported-vehicle listing or harness recommendation until validated on a vehicle.
+    # Nominal geometry: https://kiamedia.com/us/en/models/telluride-hev/2027/specifications
+    CarSpecs(wheelbase=2.969, steerRatio=14.33),
+  )
 
   # Genesis
   GENESIS_GV60_EV_1ST_GEN = HyundaiCanFDPlatformConfig(
@@ -1036,6 +1047,8 @@ FW_QUERY_CONFIG = FwQueryConfig(
   # We lose these ECUs without the comma power on these cars.
   # Note that we still attempt to match with them when they are present
   non_essential_ecus={
+    # The Telluride can return camera/radar firmware without an EPS response at startup.
+    Ecu.eps: [CAR.KIA_TELLURIDE_LQ2],
     Ecu.abs: [CAR.HYUNDAI_PALISADE, CAR.HYUNDAI_SONATA, CAR.HYUNDAI_SANTA_FE_2022, CAR.KIA_K5_2021, CAR.HYUNDAI_ELANTRA_2021,
               CAR.HYUNDAI_SANTA_FE, CAR.HYUNDAI_KONA_EV_2022, CAR.HYUNDAI_KONA_EV, CAR.HYUNDAI_CUSTIN_1ST_GEN, CAR.KIA_SORENTO,
               CAR.KIA_CEED, CAR.KIA_SELTOS],

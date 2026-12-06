@@ -101,6 +101,11 @@ legend = ["LAT_ACCEL_FACTOR", "MAX_LAT_ACCEL_MEASURED", "FRICTION"]
 "GENESIS_G70_2021_NON_SCC" = "HYUNDAI_SONATA"
 "HYUNDAI_BAYON_1ST_GEN_NON_SCC" = "HYUNDAI_SONATA"
 "HYUNDAI_VENUE_2021_NON_SCC" = "HYUNDAI_KONA_EV"
+# Angle-steering platform with no measured LQ2 tuning. The torque tune exists only so a
+# dashcam/noOutput fallback has finite generic values; the supported angle path replaces it with
+# the angle PID and the max lateral accel is the existing 2.5 m/s^2 fallback. This is not
+# Telluride-measured torque or lateral data.
+"KIA_TELLURIDE_LQ2" = "KIA_SORENTO_4TH_GEN"
 "HYUNDAI_SONATA_2024" = "HYUNDAI_SONATA_HYBRID"
 "KIA_SORENTO_2024" = "KIA_SORENTO_4TH_GEN"
 "CHEVROLET_BOLT_NON_ACC_2ND_GEN" = "CHEVROLET_BOLT_EUV"

@@ -9,7 +9,8 @@
 // → slip factor) that determine the ISO lateral accel/jerk limits at the steering angle level.
 //
 // The model ID is passed from openpilot via safety_param_sp bits [11:14] (4 bits = 16 possible models).
-// ID 0 is reserved for "unknown/fallback" and uses the baseline (most conservative) model.
+// ID 0 is reserved for "unknown/fallback" and uses the existing baseline parameters. That is a
+// defined fallback, not evidence that the baseline limits are correct for the unknown platform.
 //
 // The slip_factor is pre-computed from calc_slip_factor(VehicleModel(CP)) in Python.
 // See opendbc/car/vehicle_model.py for the formula.
@@ -17,7 +18,7 @@
 // Model IDs — passed via safety_param_sp bits [11:14]
 // These must stay in sync with HyundaiAngleSteeringModel in values.py
 enum {
-  HYUNDAI_ANGLE_MODEL_BASELINE = 0,             // fallback: uses KIA_SPORTAGE_HEV_2026 (most conservative)
+  HYUNDAI_ANGLE_MODEL_BASELINE = 0,             // fallback: uses KIA_SPORTAGE_HEV_2026; not a validation for other platforms
   HYUNDAI_ANGLE_MODEL_KIA_SPORTAGE_HEV_2026,    // 1 - baseline vehicle
   HYUNDAI_ANGLE_MODEL_HYUNDAI_IONIQ_5_PE,        // 2
   HYUNDAI_ANGLE_MODEL_KIA_EV6_2025,              // 3
@@ -44,7 +45,7 @@ static inline uint8_t hyundai_get_angle_model_id(uint16_t param_sp) {
 
 
 // Look up the angle steering params for a given model ID.
-// Returns the baseline (most conservative) model for unknown IDs.
+// Returns the existing baseline parameters for unknown IDs (a fallback, not a validation).
 static const AngleSteeringParams *hyundai_get_angle_params(uint8_t model_id) {
   // Vehicle model parameters for each angle steering platform.
   // slip_factor: calc_slip_factor(VehicleModel(CP))  — see vehicle_model.py

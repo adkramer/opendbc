@@ -961,6 +961,263 @@ class TestHyundaiCanfdLKASteeringAltAngleWheelButtons(TestHyundaiCanfdLKASteerin
     self.assertTrue(self.safety.get_controls_allowed())
 
 
+class _TellurideHybridRXChecks:
+  """Shared checks for the opt-in 2027 Telluride hybrid receive configuration.
+
+  The gas RX check is ACCELERATOR_ALT (0x105, 32 B, bus 1) at ~50 Hz with COUNTER advancing by exactly 2 per frame.
+  HyundaiSafetyFlagsSP.CANFD_TELLURIDE_HYBRID_RX is only honoured on the LKA-steering path with the hybrid gas signal
+  and without the LX3 half-rate counter flag.
+  """
+
+  GAS_MSG = ("ACCELERATOR_ALT", "ACCELERATOR_PEDAL")
+  HALF_RATE_ADDRS: tuple[int, ...] = (0x105,)
+  MAX_WRONG_COUNTERS = common.MAX_WRONG_COUNTERS
+
+  def _gas_frame(self, counter):
+    """ACCELERATOR_ALT with an explicit counter and the packer's valid checksum"""
+    return self.packer.make_can_msg_safety(self.GAS_MSG[0], self.PT_BUS, {"COUNTER": counter, self.GAS_MSG[1]: 0})
+
+  def _std_gas_msg(self, gas):
+    """ACCELERATOR_ALT with the packer's default +1 counter"""
+    return self.packer.make_can_msg_safety(self.GAS_MSG[0], self.PT_BUS, {self.GAS_MSG[1]: gas})
+
+  def _user_gas_msg(self, gas):
+    # the car delivers every other frame: burn one packer counter value so the counter moves by 2
+    self.packer.make_can_msg_safety(self.GAS_MSG[0], self.PT_BUS, {})
+    return self._std_gas_msg(gas)
+
+  def _rx_check_msg(self, addr, bus, values=None):
+    # the generic RX-check tests build consecutive frames; this message steps its counter by 2 on this car
+    if addr in self.HALF_RATE_ADDRS:
+      self.packer.make_can_msg_safety(addr, bus, {})
+    return super()._rx_check_msg(addr, bus, values)
+
+  def _rx_checked_msgs(self, button_msg=None, gas_msg=None):
+    """Receive every RX-checked message once (valid checksums and counters unless overridden)."""
+    button_msg = button_msg or self._button_msg
+    gas_msg = gas_msg or self._user_gas_msg
+    self._rx(gas_msg(0))
+    self._rx(self._user_brake_msg(0))
+    self._rx(self._speed_msg(0))
+    self._rx(self._torque_driver_msg(0))
+    self._rx(button_msg(0))
+    self._rx(self._pcm_status_msg(False))
+
+  def _gas_rx_check_index(self):
+    cfg = self.safety.safety_a.setup.current_safety_config
+    for i in range(cfg.rx_checks_len):
+      if cfg.rx_checks[i].msg[0].addr == 0x105:
+        return i
+    raise AssertionError("no 0x105 RX check")
+
+  def test_rx_checks_satisfied_by_telluride_gas(self):
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx_checked_msgs()
+    self.assertTrue(self.safety.safety_config_valid())
+
+  def test_gas_counter_step(self):
+    # +2 accepted
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx_checked_msgs()
+    self.assertTrue(self.safety.safety_config_valid())
+
+    # +1 (the packer default) rejected, and controls drop out
+    self.safety.set_controls_allowed(True)
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx(self._std_gas_msg(0))
+    self.assertFalse(self.safety.safety_config_valid())
+    self.assertFalse(self.safety.get_controls_allowed())
+
+    # repeated frame (counter +0) rejected as well
+    self._reset_safety_hooks()
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx_checked_msgs()
+    self.assertTrue(self.safety.safety_config_valid())
+    self.safety.set_controls_allowed(True)
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx(self._gas_frame(7))
+    self.assertFalse(self.safety.safety_config_valid())
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_counter_wrap(self):
+    self._reset_safety_hooks()
+    self.safety.set_timer(0)
+    idx = self._gas_rx_check_index()
+
+    # the 254 -> 0 -> 2 wrap observed on the car validates; the first frame has nothing to follow, so it is one
+    # wrong step from the reset last_counter (tolerated by the MAX_WRONG_COUNTERS debounce)
+    for counter, wrong in ((252, 1), (254, 0), (0, 0), (2, 0)):
+      self.assertTrue(self._rx(self._gas_frame(counter)), counter)
+      self.assertEqual(wrong, self.safety.safety_a.state.rx_status[idx].wrong_counters, counter)
+
+  def test_wrong_bus_length_and_id_ignored_then_stale(self):
+    self.safety.set_timer(0)
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx_checked_msgs()
+    self.assertTrue(self.safety.safety_config_valid())
+
+    # these frames do not match the 0x105 check: they do not refresh it and do not invalidate it on their own
+    idx = self._gas_rx_check_index()
+    last_timestamp = self.safety.safety_a.state.rx_status[idx].last_timestamp
+    for msg in (self.packer.make_can_msg_safety("ACCELERATOR_ALT", 0, {self.GAS_MSG[1]: 0}),
+                self.packer.make_can_msg_safety("ACCELERATOR_ALT", 2, {self.GAS_MSG[1]: 0}),
+                common.make_msg(self.PT_BUS, 0x105, 24),
+                common.make_msg(self.PT_BUS, 0x104, 32)):
+      self.assertTrue(self._rx(msg))
+      self.assertEqual(last_timestamp, self.safety.safety_a.state.rx_status[idx].last_timestamp)
+    self.assertTrue(self.safety.safety_config_valid())
+
+    # the missing valid traffic is caught by the 1 s stale check instead (strictly greater than 1 s)
+    self.safety.set_controls_allowed(True)
+    self.safety.set_timer(1_000_000)
+    self.safety.safety_tick()
+    self.assertTrue(self.safety.get_controls_allowed())
+
+    self.safety.set_controls_allowed(True)
+    self.safety.set_timer(1_000_001)
+    self.safety.safety_tick()
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.assertFalse(self.safety.safety_config_valid())
+
+  def test_flag_requires_hybrid_gas_and_no_half_rate(self):
+    # outside the intended path the flag must not change the RX checks, so the Telluride +2 stream cannot validate
+    for param, param_sp in (
+      (self.SAFETY_PARAM & ~HyundaiSafetyFlags.HYBRID_GAS, self.SAFETY_PARAM_SP),
+      (self.SAFETY_PARAM | HyundaiSafetyFlags.HYBRID_GAS,
+       self.SAFETY_PARAM_SP | HyundaiSafetyFlagsSP.CANFD_HALF_RATE_COUNTERS),
+    ):
+      with self.subTest(param=param, param_sp=param_sp):
+        self.safety.set_current_safety_param_sp(param_sp)
+        self.safety.set_safety_hooks(self.SAFETY_MODEL, param)
+        self.safety.init_tests()
+        for _ in range(self.MAX_WRONG_COUNTERS + 1):
+          self._rx_checked_msgs()
+        self.assertFalse(self.safety.safety_config_valid())
+
+
+class TestHyundaiCanfdLKASteeringTellurideHybridRX(_TellurideHybridRXChecks, TestHyundaiCanfdLKASteeringAltAngle):
+  """
+    Exercise the Telluride accelerator RX flag alongside the generic 0x1CF button configuration.
+    This tests flag composition, not the Telluride's physical wheel buttons.
+  """
+
+  SAFETY_PARAM = (HyundaiSafetyFlags.CANFD_LKA_STEER_MSG | HyundaiSafetyFlags.CANFD_LKA_STEER_MSG_ALT |
+                  HyundaiSafetyFlags.HYBRID_GAS)
+  SAFETY_PARAM_SP = HyundaiSafetyFlagsSP.CANFD_ANGLE_STEERING | HyundaiSafetyFlagsSP.CANFD_TELLURIDE_HYBRID_RX
+
+
+class TestHyundaiCanfdLKASteeringAltButtonsTellurideHybridRX(_TellurideHybridRXChecks,
+                                                            TestHyundaiCanfdLKASteeringAltAngleAltButtons):
+  """Same as above with CRUISE_BUTTONS_ALT (0x1AA): the button check stays the one the platform already selects."""
+
+  SAFETY_PARAM = (HyundaiSafetyFlags.CANFD_LKA_STEER_MSG | HyundaiSafetyFlags.CANFD_LKA_STEER_MSG_ALT |
+                  HyundaiSafetyFlags.CANFD_ALT_BUTTONS | HyundaiSafetyFlags.HYBRID_GAS)
+  SAFETY_PARAM_SP = HyundaiSafetyFlagsSP.CANFD_ANGLE_STEERING | HyundaiSafetyFlagsSP.CANFD_TELLURIDE_HYBRID_RX
+
+  def setUp(self):
+    super().setUp()
+    # the inherited setUp installs the LX3 flag set, which has no gas signal; reinstall this platform's flags
+    self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
+    self.safety.init_tests()
+
+
+class TestHyundaiCanfdLKASteeringTellurideHybridAltWheelButtons(_TellurideHybridRXChecks,
+                                                               TestHyundaiCanfdLKASteeringAltAngleWheelButtons):
+  """
+    2027 Telluride (LQ2) normal-interface posture: LKA steering + angle steering + hybrid
+    ACCELERATOR_ALT (0x105, +2) + CRUISE_BUTTONS_ALT (0x1AA, liveness) + WHEEL_BUTTONS_ALT (0x10B,
+    the real buttons). This is the only branch that installs the 0x10B RX check without the LX3
+    half-rate 0x100 gas flag.
+  """
+
+  SAFETY_PARAM = (HyundaiSafetyFlags.CANFD_LKA_STEER_MSG | HyundaiSafetyFlags.CANFD_LKA_STEER_MSG_ALT |
+                  HyundaiSafetyFlags.CANFD_ALT_BUTTONS | HyundaiSafetyFlags.HYBRID_GAS)
+  SAFETY_PARAM_SP = (HyundaiSafetyFlagsSP.CANFD_ANGLE_STEERING | HyundaiSafetyFlagsSP.CANFD_TELLURIDE_HYBRID_RX |
+                     HyundaiSafetyFlagsSP.CANFD_ALT_WHEEL_BUTTONS)
+  TX_MSGS = [[0x110, 0], [0x1CF, 1], [0x362, 0], [0x10B, 1]]
+  HALF_RATE_ADDRS = (0x105, 0x10B)
+
+  def setUp(self):
+    super().setUp()
+    # the inherited setUp installs the LX3 half-rate flag set; reinstall this platform's flags
+    self.safety.set_current_safety_param_sp(self.SAFETY_PARAM_SP)
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
+    self.safety.init_tests()
+
+  def _rx_check_msg(self, addr, bus, values=None):
+    # both 0x105 and 0x10B step their counter by 2 on this car
+    if addr in self.HALF_RATE_ADDRS:
+      self.packer.make_can_msg_safety(addr, bus, {})
+    return common.CarSafetyTest._rx_check_msg(self, addr, bus, values)
+
+  def _rx_checked_msgs(self, button_msg=None, gas_msg=None, alt_buttons=True, wheel_buttons=True):
+    button_msg = button_msg or self._button_msg
+    gas_msg = gas_msg or self._user_gas_msg
+    self._rx(gas_msg(0))
+    self._rx(self._user_brake_msg(0))
+    self._rx(self._speed_msg(0))
+    self._rx(self._torque_driver_msg(0))
+    if alt_buttons:
+      self._rx(self._alt_buttons_msg(0))
+    if wheel_buttons:
+      self._rx(button_msg(0))
+    self._rx(self._pcm_status_msg(False))
+
+  def test_rx_checks_require_telluride_hybrid_gas_and_wheel_buttons(self):
+    # all three parts are required together: 0x105 (+2), 0x1AA liveness and 0x10B buttons
+    self.setUp()
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx_checked_msgs()
+    self.assertTrue(self.safety.safety_config_valid())
+
+    self.setUp()
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx_checked_msgs(wheel_buttons=False)
+    self.assertFalse(self.safety.safety_config_valid())
+
+    self.setUp()
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx_checked_msgs(alt_buttons=False)
+    self.assertFalse(self.safety.safety_config_valid())
+
+  def test_telluride_flag_without_wheel_button_flag_keeps_alt_buttons(self):
+    # flag composition: Telluride hybrid + alt buttons, but no wheel-button request, must keep the
+    # existing 0x1AA posture and never read 0x10B as a button.
+    self.safety.set_current_safety_param_sp(HyundaiSafetyFlagsSP.CANFD_ANGLE_STEERING |
+                                            HyundaiSafetyFlagsSP.CANFD_TELLURIDE_HYBRID_RX)
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, self.SAFETY_PARAM)
+    self.safety.init_tests()
+
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx_checked_msgs(wheel_buttons=False)
+    self.assertTrue(self.safety.safety_config_valid())
+
+    self._rx(self._pcm_status_msg(False))
+    self._rx(self._wheel_buttons_msg({"SET_DECEL_BTN": 1}))
+    self._rx(self._pcm_status_msg(True))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._pcm_status_msg(False))
+    self._rx(self._alt_buttons_msg(hyundai_common.Buttons.SET))
+    self._rx(self._pcm_status_msg(True))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_lfa_button_off_then_next_press_is_a_new_edge(self):
+    # First-milestone button-OFF path: 0x10B bit 87 released must report NOT_PRESSED so a later
+    # press is a fresh MADS rising edge. This is the decode the panda and carstate both rely on.
+    for _ in range(self.MAX_WRONG_COUNTERS + 1):
+      self._rx_checked_msgs()
+    self.assertTrue(self.safety.safety_config_valid())
+
+    self.safety.set_mads_button_press(-1)
+    self._rx(self._lkas_button_msg(True))
+    self.assertEqual(self.safety.get_mads_button_press(), 1)
+    self._rx(self._lkas_button_msg(False))
+    self.assertEqual(self.safety.get_mads_button_press(), 0)
+    self._rx(self._lkas_button_msg(True))
+    self.assertEqual(self.safety.get_mads_button_press(), 1)
+
+
 CAMERA_SCC_COMBOS = [c for c in ALL_GAS_EV_HYBRID_COMBOS if c["EXTRA_SAFETY_PARAM"] & HyundaiSafetyFlags.CAMERA_SCC]
 
 

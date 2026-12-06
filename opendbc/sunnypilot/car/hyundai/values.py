@@ -15,6 +15,7 @@ class HyundaiSafetyFlagsSP:
   HAS_LDA_BUTTON = 4
   NON_SCC = 8
   CCNC = 16
+  CANFD_TELLURIDE_HYBRID_RX = 32  # ACCELERATOR_ALT (0x105) counter advances by 2 per frame (2027 Telluride hybrid)
   CANFD_LFA_ALT_STEER = 64
   CANFD_ANGLE_STEERING = 128
   CANFD_HALF_RATE_COUNTERS = 256  # ACCELERATOR_BRAKE_ALT (0x100) counter advances by 2 per frame (2026 Palisade LX3)
@@ -28,7 +29,7 @@ ANGLE_MODEL_MASK = 0xF
 
 
 class HyundaiAngleSteeringModel:
-  BASELINE = 0                    # fallback: uses KIA_SPORTAGE_HEV_2026 (most conservative)
+  BASELINE = 0                    # fallback: uses KIA_SPORTAGE_HEV_2026; not a validation for other platforms
   KIA_SPORTAGE_HEV_2026 = 1      # baseline vehicle
   HYUNDAI_IONIQ_5_PE = 2
   KIA_EV6_2025 = 3
@@ -57,6 +58,10 @@ ANGLE_STEERING_MODEL_BY_CAR: dict[str, int] = {
   "GENESIS_GV70_ELECTRIFIED_2ND_GEN":   HyundaiAngleSteeringModel.GENESIS_GV70_E_2ND_GEN,
   "HYUNDAI_AZERA_HEV_7TH_GEN":         HyundaiAngleSteeringModel.HYUNDAI_AZERA_HEV_7TH,
   "HYUNDAI_PALISADE_LX3":               HyundaiAngleSteeringModel.HYUNDAI_PALISADE_LX3,
+  # 2027 Kia Telluride (LQ2) is deliberately NOT listed: there is no measured LQ2 wheelbase,
+  # steer ratio or slip factor, so it takes the generic .get(candidate, 0) BASELINE fallback
+  # (same as KIA_SPORTAGE_HEV_2026) in the interface and the panda's unknown-id clamp. Do not add
+  # an entry here until an LQ2 model id and measurement exist; the fallback is not a validation.
 }
 
 

@@ -45,6 +45,11 @@ NO_DATES_PLATFORMS = {
 }
 
 CANFD_EXPECTED_ECUS = {Ecu.fwdCamera, Ecu.fwdRadar}
+# Per-car exceptions where an ECU outside the generic CAN-FD set is verified. The LQ2 MDPS
+# answered with an exact byte string and that string is part of its recognition rule.
+CANFD_EXPECTED_ECUS_BY_CAR = {
+  CAR.KIA_TELLURIDE_LQ2: CANFD_EXPECTED_ECUS | {Ecu.eps},
+}
 
 # CAN-only feature flags that should not appear on CAN FD platforms
 CAN_FEATURE_FLAGS = (HyundaiFlags.CLUSTER_GEARS | HyundaiFlags.TCU_GEARS | HyundaiFlags.CHECKSUM_CRC8 |
@@ -106,7 +111,8 @@ class TestHyundaiFingerprint(unittest.TestCase):
       if not (car_model.config.flags & HyundaiFlags.CANFD):
         continue
       ecus = {fw[0] for fw in FW_VERSIONS[car_model].keys()}
-      ecus_not_in_whitelist = ecus - CANFD_EXPECTED_ECUS
+      expected_ecus = CANFD_EXPECTED_ECUS_BY_CAR.get(car_model, CANFD_EXPECTED_ECUS)
+      ecus_not_in_whitelist = ecus - expected_ecus
       ecu_strings = ", ".join([f"Ecu.{ecu}" for ecu in ecus_not_in_whitelist])
       assert len(ecus_not_in_whitelist) == 0, \
                        f"{car_model}: Car model has unexpected ECUs: {ecu_strings}"

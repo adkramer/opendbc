@@ -326,7 +326,8 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
       cancel_btns = cp.vl_all["WHEEL_BUTTONS_ALT"]["CANCEL_BTN"]
       self.cruise_buttons.extend(Buttons.CANCEL if cancel else
                                  Buttons.RES_ACCEL if res and not set_ else
-                                 Buttons.SET_DECEL if set_ and not res else Buttons.NONE
+                                 Buttons.SET_DECEL if set_ and not res else
+                                 Buttons.GAP_DIST if getattr(self, "map_gap_button", False) and res and set_ else Buttons.NONE
                                  for res, set_, cancel in zip(res_btns, set_btns, cancel_btns, strict=True))
       self.main_buttons.extend(cp.vl_all["WHEEL_BUTTONS_ALT"]["MAIN_BTN"])
       self.buttons_counter = cp.vl["WHEEL_BUTTONS_ALT"]["COUNTER"]

@@ -39,14 +39,18 @@
   {0x1A0, (e_can), 32, .check_relay = (longitudinal)},  /* SCC_CONTROL */ \
 
 // *** Addresses checked in rx hook ***
+// TCS, wheel speeds and MDPS are the same on every CAN-FD car; only the gas check varies per platform.
+#define HYUNDAI_CANFD_COMMON_RX_CHECKS_NON_GAS(pt_bus)                                                            \
+  {.msg = {{0x175, (pt_bus), 24, 50U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{0xa0, (pt_bus), 24, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  {.msg = {{0xea, (pt_bus), 24, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+
 // EV, ICE, HYBRID: ACCELERATOR (0x35), ACCELERATOR_BRAKE_ALT (0x100), ACCELERATOR_ALT (0x105)
 #define HYUNDAI_CANFD_COMMON_RX_CHECKS(pt_bus)                                                                          \
   {.msg = {{0x35, (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true},                  \
            {0x100, (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true},                 \
            {0x105, (pt_bus), 32, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}}},               \
-  {.msg = {{0x175, (pt_bus), 24, 50U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
-  {.msg = {{0xa0, (pt_bus), 24, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
-  {.msg = {{0xea, (pt_bus), 24, 100U, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+  HYUNDAI_CANFD_COMMON_RX_CHECKS_NON_GAS(pt_bus)
 
 #define HYUNDAI_CANFD_STD_BUTTONS_RX_CHECKS(pt_bus)                                                                                            \
   HYUNDAI_CANFD_COMMON_RX_CHECKS(pt_bus)                                                                                                       \
@@ -73,6 +77,32 @@
 #define HYUNDAI_CANFD_ALT_BUTTONS_HALF_RATE_GAS_RX_CHECKS(pt_bus)                                                                                \
   HYUNDAI_CANFD_HALF_RATE_GAS_COMMON_RX_CHECKS(pt_bus)                                                                                           \
   {.msg = {{0x1aa, (pt_bus), 16, 50U, .ignore_checksum = true, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+
+// 2027 Kia Telluride (LQ2) hybrid: on E-CAN the only accelerator message is ACCELERATOR_ALT (0x105), 32 bytes at about
+// 50 Hz, with COUNTER advancing by 2 per frame (validated offline on recorded source-1 traffic, including the 254 -> 0
+// -> 2 wrap; checksums verify). ACCELERATOR (0x35) never appears and the E-CAN ACCELERATOR_BRAKE_ALT (0x100) is absent,
+// so only the verified gas message can satisfy this slot. The check stays exact at +2 and keeps the standard
+// checksum/frequency checks; TCS, wheel speeds and MDPS are unchanged from HYUNDAI_CANFD_COMMON_RX_CHECKS.
+// Opt-in only (HYUNDAI_PARAM_SP_CANFD_TELLURIDE_HYBRID_RX) and only offered on the LKA-steering receive path.
+#define HYUNDAI_CANFD_TELLURIDE_HYBRID_COMMON_RX_CHECKS(pt_bus)                                                                                \
+  {.msg = {{0x105, (pt_bus), 32, 50U, .max_counter = 0xffU, .ignore_quality_flag = true, .counter_step = 2U}, { 0 }, { 0 }}},  \
+  HYUNDAI_CANFD_COMMON_RX_CHECKS_NON_GAS(pt_bus)
+
+#define HYUNDAI_CANFD_TELLURIDE_HYBRID_STD_BUTTONS_RX_CHECKS(pt_bus)                                                                             \
+  HYUNDAI_CANFD_TELLURIDE_HYBRID_COMMON_RX_CHECKS(pt_bus)                                                                                        \
+  {.msg = {{0x1cf, (pt_bus), 8, 50U, .ignore_checksum = true, .max_counter = 0xfU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+
+#define HYUNDAI_CANFD_TELLURIDE_HYBRID_ALT_BUTTONS_RX_CHECKS(pt_bus)                                                                             \
+  HYUNDAI_CANFD_TELLURIDE_HYBRID_COMMON_RX_CHECKS(pt_bus)                                                                                        \
+  {.msg = {{0x1aa, (pt_bus), 16, 50U, .ignore_checksum = true, .max_counter = 0xffU, .ignore_quality_flag = true}, { 0 }, { 0 }}},  \
+
+// 2027 Telluride (LQ2) full posture used by the normal interface: the hybrid 0x105 gas check above,
+// plus CRUISE_BUTTONS_ALT (0x1AA) for liveness and WHEEL_BUTTONS_ALT (0x10B) as the real button
+// source. 0x10B is the same verified 16 B / 25 Hz / exact +2 counter message as on LX3, but the gas
+// check must stay the Telluride 0x105 one, so this cannot reuse HYUNDAI_CANFD_ALT_WHEEL_BUTTONS_RX_CHECKS.
+#define HYUNDAI_CANFD_TELLURIDE_HYBRID_ALT_WHEEL_BUTTONS_RX_CHECKS(pt_bus)                                                                      \
+  HYUNDAI_CANFD_TELLURIDE_HYBRID_ALT_BUTTONS_RX_CHECKS(pt_bus)                                                                                   \
+  {.msg = {{0x10b, (pt_bus), 16, 25U, .max_counter = 0xffU, .ignore_quality_flag = true, .counter_step = 2U}, { 0 }, { 0 }}},  \
 
 // 2026 Palisade (LX3): the steering-wheel buttons are not in CRUISE_BUTTONS_ALT (0x1AA) at all. Its CRUISE_BUTTONS,
 // ADAPTIVE_CRUISE_MAIN_BTN and LDA_BTN fields never changed across every press of every button on route
@@ -449,6 +479,12 @@ static safety_config hyundai_canfd_init(uint16_t param) {
   // only consulted here when selecting the RX checks, so they stay block scoped
   const bool hyundai_canfd_half_rate_counters = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_CANFD_HALF_RATE_COUNTERS);
   const bool hyundai_canfd_alt_wheel_buttons_param = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_CANFD_ALT_WHEEL_BUTTONS);
+  // 2027 Telluride (LQ2) hybrid only: it is the hybrid gas decode that makes 0x105 the accelerator input, and the LX3
+  // half-rate selection is never combined with it. If both are requested, the LX3 branch below wins when alt buttons
+  // are set and the standard checks stay otherwise; either way a misconfigured car gets a config its traffic cannot
+  // satisfy (controls stay off) instead of relaxing any check.
+  const bool hyundai_canfd_telluride_hybrid_rx = GET_FLAG(safety_setup.current_safety_param_sp, HYUNDAI_PARAM_SP_CANFD_TELLURIDE_HYBRID_RX) &&
+                                                 safety_setup.hyundai_hybrid_gas_signal && !hyundai_canfd_half_rate_counters;
   // the rx hook may only read 0x10B once the RX checks below validate it; set true in exactly that branch
   safety_setup.hyundai_canfd_alt_wheel_buttons = false;
 
@@ -533,7 +569,29 @@ static safety_config hyundai_canfd_init(uint16_t param) {
         HYUNDAI_CANFD_SCC_ADDR_CHECK(1)
       };
 
-      // RX checks. The half-rate and wheel-button variants are the 2026 Palisade (LX3)
+      // Same two button variants with the 2027 Telluride hybrid gas check (0x105, +2; see
+      // HYUNDAI_CANFD_TELLURIDE_HYBRID_COMMON_RX_CHECKS). These combinations preserve the existing button checks;
+      // they do not integrate the Telluride's observed 0x10B wheel-button input.
+      static const RxCheck hyundai_canfd_lka_steer_msg_telluride_hybrid_rx_checks[] = {
+        HYUNDAI_CANFD_TELLURIDE_HYBRID_STD_BUTTONS_RX_CHECKS(1)
+        HYUNDAI_CANFD_SCC_ADDR_CHECK(1)
+      };
+
+      static const RxCheck hyundai_canfd_lka_steer_msg_alt_buttons_telluride_hybrid_rx_checks[] = {
+        HYUNDAI_CANFD_TELLURIDE_HYBRID_ALT_BUTTONS_RX_CHECKS(1)
+        HYUNDAI_CANFD_SCC_ADDR_CHECK(1)
+      };
+
+      // Full LQ2 posture: the Telluride hybrid 0x105 gas check plus the real WHEEL_BUTTONS_ALT
+      // (0x10B) buttons. 0x1AA stays RX-checked for liveness only, exactly like the LX3 set.
+      static const RxCheck hyundai_canfd_lka_steer_msg_telluride_hybrid_alt_wheel_buttons_rx_checks[] = {
+        HYUNDAI_CANFD_TELLURIDE_HYBRID_ALT_WHEEL_BUTTONS_RX_CHECKS(1)
+        HYUNDAI_CANFD_SCC_ADDR_CHECK(1)
+      };
+
+      // RX checks. The half-rate and wheel-button variants are the 2026 Palisade (LX3); the Telluride hybrid variants
+      // are only reachable without the half-rate flag. The Telluride hybrid + wheel-buttons branch is the full LQ2
+      // normal-interface posture and is the only one that installs 0x10B without the LX3 half-rate 0x100 gas check.
       if (safety_setup.hyundai_canfd_alt_buttons && hyundai_canfd_half_rate_counters) {
         if (hyundai_canfd_alt_wheel_buttons_param) {
           safety_setup.hyundai_canfd_alt_wheel_buttons = true;
@@ -542,9 +600,23 @@ static safety_config hyundai_canfd_init(uint16_t param) {
           SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_alt_buttons_half_rate_rx_checks, ret);
         }
       } else if (safety_setup.hyundai_canfd_alt_buttons) {
-        SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_alt_buttons_rx_checks, ret);
+        if (hyundai_canfd_telluride_hybrid_rx && hyundai_canfd_alt_wheel_buttons_param) {
+          // LQ2: the hybrid 0x105 gas check and WHEEL_BUTTONS_ALT must be installed together, or
+          // the car's own traffic can never satisfy the receive checks. This is the only branch
+          // that enables the wheel-button decode without the LX3 half-rate flag.
+          safety_setup.hyundai_canfd_alt_wheel_buttons = true;
+          SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_telluride_hybrid_alt_wheel_buttons_rx_checks, ret);
+        } else if (hyundai_canfd_telluride_hybrid_rx) {
+          SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_alt_buttons_telluride_hybrid_rx_checks, ret);
+        } else {
+          SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_alt_buttons_rx_checks, ret);
+        }
       } else {
-        SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_rx_checks, ret);
+        if (hyundai_canfd_telluride_hybrid_rx) {
+          SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_telluride_hybrid_rx_checks, ret);
+        } else {
+          SET_RX_CHECKS(hyundai_canfd_lka_steer_msg_rx_checks, ret);
+        }
       }
 
       // TX messages. With the wheel buttons validated, buttons are spoofed on WHEEL_BUTTONS_ALT (0x10B) only and
