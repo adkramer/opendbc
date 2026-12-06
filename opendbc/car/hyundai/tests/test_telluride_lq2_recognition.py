@@ -6,7 +6,7 @@ route files or vehicle identifiers required.
 
 import unittest
 
-from opendbc.car import gen_empty_fingerprint, structs
+from opendbc.car import Bus, gen_empty_fingerprint, structs
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.fw_versions import match_fw_to_car
 from opendbc.car.hyundai.values import CAR
@@ -49,8 +49,9 @@ class TestTellurideLQ2Recognition(unittest.TestCase):
     candidate = str(CAR.KIA_TELLURIDE_LQ2)
     CarInterface = interfaces[candidate]
 
-    # No active Hyundai interface: the MOCK state/controller are used instead.
-    self.assertEqual(CarInterface.CarState.__module__, "opendbc.car.mock.carstate")
+    # No active Hyundai interface: the MOCK controller is used, with a read-only Telluride
+    # CarState that parses bus 1 but never enables control.
+    self.assertEqual(CarInterface.CarState.__module__, "opendbc.car.hyundai.telluride")
     self.assertEqual(CarInterface.CarController.__module__, "opendbc.car.mock.carcontroller")
 
     CP = CarInterface.get_non_essential_params(candidate)
@@ -63,7 +64,8 @@ class TestTellurideLQ2Recognition(unittest.TestCase):
 
     # A recognized platform cannot emit a CAN command even with control enabled in CarControl.
     CI = CarInterface(CP, CP_SP)
-    self.assertEqual(CI.can_parsers, {})
+    self.assertEqual(set(CI.can_parsers), {Bus.pt})
+    self.assertEqual(CI.can_parsers[Bus.pt].bus, 1)
     CC = structs.CarControl(enabled=True, latActive=True, longActive=True).as_reader()
     _, sent = CI.apply(CC, structs.CarControlSP(), 0)
     self.assertEqual(sent, [])
