@@ -11,8 +11,9 @@ import unittest
 from opendbc.can import CANParser, CANPacker
 from opendbc.car import Bus, CanData, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags
+from opendbc.car.hyundai.carcontroller import compute_torque_reduction_gain
 from opendbc.car.hyundai.tests.telluride_common import CANDIDATE, supported_interface
+from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags
 from opendbc.sunnypilot.car.hyundai.adrv_relay import HOLD_FRAMES, PERSIST_FRAMES, PRESSED_GRACE_FRAMES
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
 
@@ -247,7 +248,7 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     self.assertGreater(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)
 
   def _drive_acc_to_hda(self, n, relay, frames, lat_active=True, button=0, include_cb=True,
-                        corrupt_cb=False, torque=0.0, mdps_active=None):
+                        corrupt_cb=False, torque=0.0, mdps_active=None, wheel_speed_kph=10.0):
     """One 100 Hz step with the previous controller output relayed on 0xCB.
 
     ``relay`` is ``None`` for a faithful one-frame-late echo, or ``(angle, gain, active)`` for a
@@ -263,7 +264,8 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
         relay_frame = relay
       t = 1_000_000_000 + n * 20_000_000
       packet = _packet(n, main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2,
-                       button=button, steer=self.CI.CS.op_lat_cmd[0], torque=torque,
+                        button=button, steer=self.CI.CS.op_lat_cmd[0], torque=torque,
+                        wheels=(wheel_speed_kph,) * 4,
                        relay_angle=relay_frame[0], relay_gain=relay_frame[1],
                        relay_active=relay_frame[2], include_cb=include_cb, mdps_active=mdps_active)
       if corrupt_cb:
@@ -286,6 +288,34 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 2)
     self.assertGreater(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)
     self.assertEqual(int(msg["LFA_BUTTON"]), 0)  # no Palisade-style stock-LFA spoof
+
+  def test_controller_uses_lq2_handoff_blend(self):
+    # At 10 m/s, settle on the light-touch shelf, then push and release.
+    def step(n, frames, torque):
+      next_n, cs, _, sends = self._drive_acc_to_hda(n, None, frames, torque=torque, wheel_speed_kph=36.0)
+      msg = _lkas_alt(sends)
+      self.assertAlmostEqual(cs.vEgoRaw, 10.0, places=2)
+      self.assertFalse(cs.steerFaultTemporary)
+      self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 2)
+      return next_n, msg["ADAS_ACIAnglTqRedcGainVal"], msg["ADAS_StrAnglReqVal"]
+
+    self._warm(main_mode=1, acc_mode=4, v_set=45, steer=5.0, relay_active=1, wheels=(36.0,) * 4)
+    n, shelf, angle = step(8, 240, 150.0)
+    self.assertAlmostEqual(shelf, compute_torque_reduction_gain(150.0, 10.0, True, shelf), delta=0.001)
+    n, first_push, push_angle = step(n, 1, 350.0)
+    self.assertAlmostEqual(push_angle, angle, delta=0.1)
+    self.assertGreater(shelf - first_push, 0.0)
+    self.assertLessEqual(shelf - first_push, 0.0161)  # 0.014 limit plus CAN quantization
+    n, gain, _ = step(n, 80, 350.0)
+    common = lx3 = 0.6
+    for _ in range(400):
+      common = compute_torque_reduction_gain(350.0, 10.0, True, common)
+      lx3 = compute_torque_reduction_gain(350.0, 10.0, True, lx3, fast_handoff=True)
+    self.assertAlmostEqual(gain, common + 0.8 * (lx3 - common), delta=0.008)
+    n, first_release, _ = step(n, 1, 150.0)
+    self.assertAlmostEqual(first_release - gain, 0.004, delta=0.0001)
+    _, recovered, _ = step(n, 220, 150.0)
+    self.assertAlmostEqual(recovered, shelf, delta=0.001)
 
   def test_acc_to_hda_substituted_relay_yields_and_holds(self):
     # Same ACC/HDA state, but the ADAS ECU substitutes its own angle/gain. The watchdog must trip,

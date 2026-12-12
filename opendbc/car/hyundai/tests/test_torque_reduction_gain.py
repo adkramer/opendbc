@@ -14,11 +14,11 @@ def full_params(platform):
   return CP
 
 
-def converged_gain(torque, v_ego, fast_handoff):
+def converged_gain(torque, v_ego, fast_handoff=False, handoff_blend=None):
   # run the rate limiter until it settles on the target for this torque/speed
   gain = 0.6
   for _ in range(400):
-    gain = compute_torque_reduction_gain(torque, v_ego, True, gain, fast_handoff=fast_handoff)
+    gain = compute_torque_reduction_gain(torque, v_ego, True, gain, fast_handoff=fast_handoff, handoff_blend=handoff_blend)
   return gain
 
 
@@ -100,6 +100,32 @@ class TestTorqueReductionGain(unittest.TestCase):
           checked += 1
           self.assertEqual(CarControllerParams(CP).STEER_THRESHOLD, 175, platform)
     self.assertGreater(checked, 5)
+
+  def test_handoff_blend_interpolates_common_and_lx3(self):
+    # LQ2: 80 % of the LX3 change on top of the common curve, applied to the target before the unchanged rate limiter.
+    for v in (2.0, 5.0, self.V_23MPH, 20.0, 30.0):
+      for torque in (250, 300, 350, 400, 470, 700):
+        common = converged_gain(torque, v)
+        lx3 = converged_gain(torque, v, fast_handoff=True)
+        expected = common + 0.8 * (lx3 - common)
+        self.assertAlmostEqual(converged_gain(torque, v, handoff_blend=0.8), expected, delta=0.008,
+                               msg=f"v {v} torque {torque}")
+
+  def test_handoff_blend_endpoints_are_the_existing_curves(self):
+    for v in (2.0, 5.0, self.V_23MPH, 20.0, 30.0):
+      for torque in (0, 150, 300, 400, 700):
+        common = converged_gain(torque, v)
+        lx3 = converged_gain(torque, v, fast_handoff=True)
+        self.assertAlmostEqual(converged_gain(torque, v, handoff_blend=0.0), common, delta=1e-9, msg=f"v {v} torque {torque}")
+        self.assertAlmostEqual(converged_gain(torque, v, handoff_blend=1.0), lx3, delta=0.004, msg=f"v {v} torque {torque}")
+
+  def test_handoff_blend_only_on_lq2(self):
+    self.assertEqual(CarControllerParams(full_params(CAR.KIA_TELLURIDE_LQ2)).HANDOFF_BLEND, 0.8)
+    self.assertIsNone(CarControllerParams(full_params(CAR.HYUNDAI_PALISADE_LX3)).HANDOFF_BLEND)
+    self.assertIsNone(CarControllerParams(full_params(CAR.KIA_EV6)).HANDOFF_BLEND)
+
+  def test_handoff_blend_inactive_is_zero(self):
+    self.assertEqual(compute_torque_reduction_gain(400, self.V_23MPH, False, 0.0, handoff_blend=0.8), 0.0)
 
   def test_inactive_is_zero(self):
     self.assertEqual(compute_torque_reduction_gain(400, self.V_23MPH, False, 0.0, fast_handoff=True), 0.0)

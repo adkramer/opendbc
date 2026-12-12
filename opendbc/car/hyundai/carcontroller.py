@@ -46,20 +46,23 @@ def get_baseline_safety_cp():
   return CarInterface.get_non_essential_params(ANGLE_SAFETY_BASELINE_MODEL)
 
 
-def compute_torque_reduction_gain(steering_torque, v_ego, lat_active, last_gain, fast_handoff=False):
+def compute_torque_reduction_gain(steering_torque, v_ego, lat_active, last_gain, fast_handoff=False, *, handoff_blend=None):
   if lat_active:
     ceiling = np.interp(v_ego, [0.5, 1.5], [1.0, 0.85])
     shelf = np.interp(v_ego, [2, 11], [0.45, 0.6])
     floor = np.interp(v_ego, [2, 22], [0.1, 0.3])
-    if fast_handoff:
+    bp1 = np.interp(v_ego, [2, 11], [75, 125])
+    bp2 = np.interp(v_ego, [2, 11], [125, 150])
+    bp3 = np.interp(v_ego, [2, 11], [175, 275])
+    bp4 = np.interp(v_ego, [2, 22], [400, 700])
+    target = np.interp(abs(steering_torque), [bp1, bp2, bp3, bp4], [ceiling, shelf, shelf, floor])
+
+    if fast_handoff or handoff_blend is not None:
       # LX3: with the stock floor (0.1 at 4.5 mph rising to 0.3 at 49 mph) the EPS still held 18-28 % of its authority
       # against 400-600 unit overrides on route 69fb86b6677ce882/00000017--e353e21886, which still felt stiff. Use the
       # stock table's low-speed floor at every speed; it only differs from stock above 2 m/s (4.5 mph).
-      floor = 0.1
-    bp1 = np.interp(v_ego, [2, 11], [75, 125])
-    bp2 = np.interp(v_ego, [2, 11], [125, 150])
-    if fast_handoff:
-      # HyundaiFlags.CANFD_FAST_OVERRIDE_HANDOFF (2026 Palisade LX3): same ceiling/shelf/floor and the same nudge
+      lx3_floor = 0.1
+      # HyundaiFlags.CANFD_FAST_OVERRIDE_HANDOFF (2026 Palisade LX3): same ceiling/shelf and the same nudge
       # region (bp1/bp2), but the drop from the shelf starts just above the steerOverride threshold and reaches the
       # floor well before the stock 400-700 units (first tune: bp3 180-200, bp4 240-360). On route 69fb86b6677ce882/00000011--6f004f6f07
       # the driver's overrides peaked at 300-470 units while the stock curve still left the gain at 0.25-0.40,
@@ -73,12 +76,14 @@ def compute_torque_reduction_gain(steering_torque, v_ego, lat_active, last_gain,
       # well short of the stock 400-700. Floor, shelf, ceiling and ramp rates are unchanged.
       # bp3 is capped at the stock breakpoint, which is lower below ~11 mph, so this curve is never stiffer than the
       # one every other angle-steering car uses.
-      bp3 = min(np.interp(v_ego, [2, 11], [205, 225]), np.interp(v_ego, [2, 11], [175, 275]))
-      bp4 = np.interp(v_ego, [2, 22], [290, 420])
-    else:
-      bp3 = np.interp(v_ego, [2, 11], [175, 275])
-      bp4 = np.interp(v_ego, [2, 22], [400, 700])
-    target = np.interp(abs(steering_torque), [bp1, bp2, bp3, bp4], [ceiling, shelf, shelf, floor])
+      lx3_bp3 = min(np.interp(v_ego, [2, 11], [205, 225]), bp3)
+      lx3_bp4 = np.interp(v_ego, [2, 22], [290, 420])
+      lx3_target = np.interp(abs(steering_torque), [bp1, bp2, lx3_bp3, lx3_bp4], [ceiling, shelf, shelf, lx3_floor])
+      if fast_handoff:
+        target = lx3_target
+      else:
+        # Softer handoff: move only ``handoff_blend`` of the way from the common curve to the LX3 curve.
+        target += handoff_blend * (lx3_target - target)
 
   else:
     target = 0.0
@@ -193,7 +198,8 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
       #                                             self.params, self.BASELINE_VM)
 
       apply_torque = compute_torque_reduction_gain(CS.out.steeringTorque, v_ego_raw, CC.latActive, self.apply_torque_last,
-                                                   fast_handoff=bool(self.CP.flags & HyundaiFlags.CANFD_FAST_OVERRIDE_HANDOFF))
+                                                   fast_handoff=bool(self.CP.flags & HyundaiFlags.CANFD_FAST_OVERRIDE_HANDOFF),
+                                                   handoff_blend=self.params.HANDOFF_BLEND)
       apply_steer_req = CC.latActive and apply_torque != 0
 
       # Failsafe if we detected we'd violate safety

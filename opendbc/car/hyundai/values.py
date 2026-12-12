@@ -34,6 +34,9 @@ class CarControllerParams:
   SMOOTHING_ANGLE_ALPHA_MATRIX = [0.05, 0.1, 0.3, 0.6, 1]
   SMOOTHING_ANGLE_MAX_VEGO = SMOOTHING_ANGLE_VEGO_MATRIX[-1]
 
+  # Angle steering: fraction of the LX3 fast handoff curve to blend into the common curve (0 = common, 1 = LX3).
+  HANDOFF_BLEND = None
+
   def __init__(self, CP):
     self.STEER_DELTA_UP = 3
     self.STEER_DELTA_DOWN = 7
@@ -80,6 +83,10 @@ class CarControllerParams:
     # Default for most HKG
     else:
       self.STEER_MAX = 384
+
+    if CP.carFingerprint == CAR.KIA_TELLURIDE_LQ2:
+      # 2027 Telluride LQ2: use 80 % of the LX3 handoff change with the LQ2's existing steerOverride threshold.
+      self.HANDOFF_BLEND = 0.8
 
 
 class HyundaiSafetyFlags(IntFlag):
