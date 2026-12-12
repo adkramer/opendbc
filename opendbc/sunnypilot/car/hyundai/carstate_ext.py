@@ -34,6 +34,7 @@ class CarStateExt:
     # last lateral command the CarController sent: (angle deg, torque-reduction gain, active). Written by the
     # controller each frame so the ADRV relay watchdog below can compare it with what the MDPS actually received.
     self.op_lat_cmd = (0.0, 0.0, False)
+    self.op_lat_cmd_ns = 0  # when that command was produced, so telemetry can require it to be recent
     self.adrv_relay_watchdog = AdrvRelayWatchdog()
     self.mdps_aci_fault_frames = 0
 

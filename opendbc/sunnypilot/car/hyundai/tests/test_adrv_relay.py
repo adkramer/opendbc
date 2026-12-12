@@ -1,8 +1,8 @@
 import unittest
 
 from opendbc.sunnypilot.car.hyundai.adrv_relay import (AdrvRelayWatchdog, PERSIST_FRAMES, GAIN_ONLY_PERSIST_FRAMES,
-                                                       HOLD_FRAMES, PRESSED_GRACE_FRAMES, RELAY_ANGLE_MAX,
-                                                       RELAY_SLEW_DEG_S, DT)
+                                                       HOLD_FRAMES, PRESSED_GRACE_FRAMES, CONFIRM_FRAMES,
+                                                       IDLE_GAIN_TOL, RELAY_ANGLE_MAX, RELAY_SLEW_DEG_S, DT)
 
 
 class FakeRelay:
@@ -171,6 +171,33 @@ class TestAdrvRelayWatchdog(unittest.TestCase):
     self._settle(wd, 8.6, 0.28)
     self._run(wd, PERSIST_FRAMES + HOLD_FRAMES, (8.6, 0.28), (1.4, 0.01))
     self.assertTrue(wd.fault)
+
+  def test_confirmation_requires_a_meaningful_active_match(self):
+    wd = AdrvRelayWatchdog()
+    self.assertFalse(wd.confirmed)
+    self._settle(wd, 10.0)
+    self.assertTrue(wd.confirmed)
+
+    # One non-matching frame clears the run; it takes CONFIRM_FRAMES fresh matches to confirm again.
+    self._run(wd, 1, (10.0, 0.85), (10.0, 0.30))
+    self.assertFalse(wd.confirmed)
+    self._run(wd, CONFIRM_FRAMES - 1, (10.0, 0.85), (10.0, 0.85))
+    self.assertFalse(wd.confirmed)
+    self._run(wd, 1, (10.0, 0.85), (10.0, 0.85))
+    self.assertTrue(wd.confirmed)
+
+    # An idle gain is not meaningful even when active and angle-tracking.
+    self._run(wd, 1, (10.0, 0.85), (10.0, IDLE_GAIN_TOL))
+    self.assertFalse(wd.confirmed)
+    # A mismatch or an override is not a positive match either.
+    self._run(wd, 1, (10.0, 0.85), (10.0, 0.30))
+    self.assertFalse(wd.confirmed)
+    self._run(wd, 1, (10.0, 0.85), (10.0, 0.85), pressed=True)
+    self.assertFalse(wd.confirmed)
+    # A held fault cannot be confirmed by a frame that happens to match.
+    wd.hold_frames = HOLD_FRAMES
+    self._run(wd, CONFIRM_FRAMES, (10.0, 0.85), (10.0, 0.85))
+    self.assertFalse(wd.confirmed)
 
 
 class TestRelayFaultSuppressesCancel(unittest.TestCase):

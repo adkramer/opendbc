@@ -13,7 +13,7 @@ from opendbc.car import Bus, CanData, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags
 from opendbc.car.hyundai.tests.telluride_common import CANDIDATE, supported_interface
-from opendbc.sunnypilot.car.hyundai.adrv_relay import HOLD_FRAMES
+from opendbc.sunnypilot.car.hyundai.adrv_relay import HOLD_FRAMES, PERSIST_FRAMES, PRESSED_GRACE_FRAMES
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -31,15 +31,17 @@ def _frame(name, counter, bus=1, **values):
 def _packet(n, gear=4, brake=0, wheels=(10.0, 10.0, 10.0, 10.0), steer=0.0, torque=0.0, gas=0.0,
             button=0, main_mode=0, acc_mode=0, cruise_standstill=0, distance_setting=0,
             v_set=255, distance_unit=1, hda=0, lfa_icon=0, relay_active=1, relay_gain=0.0,
-            relay_angle=None, seatbelt=1, door=0, lat_accel=0.0, include_cb=True, include_cam=True):
+            relay_angle=None, seatbelt=1, door=0, lat_accel=0.0, include_cb=True, include_cam=True,
+            mdps_active=None):
   fl, fr, rl, rr = wheels
+  mdps_active = (2 if relay_active == 2 else 1) if mdps_active is None else mdps_active
   frames = [
     _frame("GEAR_SHIFTER", n * 2, GEAR=gear),
     _frame("TCS", n, DriverBraking=brake, ACCEnable=0, ACC_REQ=0, aBasis=0),
     _frame("WHEEL_SPEEDS", n, WHL_SpdFLVal=fl, WHL_SpdFRVal=fr, WHL_SpdRLVal=rl, WHL_SpdRRVal=rr),
     _frame("STEERING_SENSORS", n, STEERING_ANGLE=steer, STEERING_RATE=0.0),
     _frame("MDPS", n, MDPS_EstStrAnglVal=steer, MDPS_StrTqSnsrVal=torque, MDPS_OutTqVal=0.0,
-           MDPS_LkaFailSta=0, MDPS_ADAS_AciFltSig_Lv2=0, MDPS_ADASAciActvSta_Lv2=2 if relay_active == 2 else 1),
+           MDPS_LkaFailSta=0, MDPS_ADAS_AciFltSig_Lv2=0, MDPS_ADASAciActvSta_Lv2=mdps_active),
     _frame("IMU_01_10ms", n, IMU_LatAccelVal=lat_accel),
     _frame("ACCELERATOR_ALT", n * 2, ACCELERATOR_PEDAL=gas),
     _frame("WHEEL_BUTTONS_ALT", n * 2,
@@ -65,6 +67,13 @@ def _packet(n, gear=4, brake=0, wheels=(10.0, 10.0, 10.0, 10.0), steer=0.0, torq
       _frame("CAM_0x362", n, bus=2),
     ]
   return frames
+
+
+def _bad_checksum(frame):
+  """Same frame with one data byte flipped: the parser drops it, so its signal timestamps never advance."""
+  dat = bytearray(frame.dat)
+  dat[-1] ^= 0x01
+  return CanData(frame.address, bytes(dat), frame.src)
 
 
 def _lkas_alt(can_sends):
@@ -237,7 +246,8 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 2)
     self.assertGreater(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)
 
-  def _drive_acc_to_hda(self, n, relay, frames, lat_active=True, button=0):
+  def _drive_acc_to_hda(self, n, relay, frames, lat_active=True, button=0, include_cb=True,
+                        corrupt_cb=False, torque=0.0, mdps_active=None):
     """One 100 Hz step with the previous controller output relayed on 0xCB.
 
     ``relay`` is ``None`` for a faithful one-frame-late echo, or ``(angle, gain, active)`` for a
@@ -252,10 +262,13 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
       else:
         relay_frame = relay
       t = 1_000_000_000 + n * 20_000_000
-      cs, sp = self.CI.update([(t, _packet(n, main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2,
-                                            button=button, steer=self.CI.CS.op_lat_cmd[0],
-                                            relay_angle=relay_frame[0], relay_gain=relay_frame[1],
-                                            relay_active=relay_frame[2]))])
+      packet = _packet(n, main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2,
+                       button=button, steer=self.CI.CS.op_lat_cmd[0], torque=torque,
+                       relay_angle=relay_frame[0], relay_gain=relay_frame[1],
+                       relay_active=relay_frame[2], include_cb=include_cb, mdps_active=mdps_active)
+      if corrupt_cb:
+        packet = [_bad_checksum(f) if f.address == 0x0CB else f for f in packet]
+      cs, sp = self.CI.update([(t, packet)])
       cc, cc_sp = _servo(lat_active)
       _, sends = self.CI.apply(cc, cc_sp, t)
     return n, cs, sp, sends
@@ -393,6 +406,101 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     hda = CANParser("hyundai_canfd_generated", [(0x1E0, 20.0)], 1)
     hda.update([(1_000_000_000, [f for f in frames if f.address == 0x1E0])])
     self.assertEqual(int(hda.vl[0x1E0]["HDA_ICON"]), 1)
+
+  # --- display-only COMMA STEERING telemetry: carStateSP.commaSteeringConfirmed ---
+
+  def test_comma_steering_defaults_false_and_fingerprint_is_not_evidence(self):
+    self.assertFalse(structs.CarStateSP().commaSteeringConfirmed)
+    # The supported LQ2 fingerprint, HDA/ACC on and 0xCB active are all present, but the controller has
+    # not produced an output yet, so there is no positive match.
+    cs, sp = self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2,
+                        relay_active=2, relay_gain=0.85, steer=5.0)
+    self.assertTrue(cs.canValid)
+    self.assertFalse(sp.commaSteeringConfirmed)
+    self.assertFalse(self.CI.CS.out_sp.commaSteeringConfirmed)
+
+  def test_comma_steering_confirms_only_a_faithful_active_relay(self):
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    _, cs, sp, sends = self._drive_acc_to_hda(20, None, 300)
+    self.assertTrue(cs.canValid)
+    self.assertTrue(self.CI.CS.op_lat_cmd[2])
+    self.assertTrue(sp.commaSteeringConfirmed)
+    self.assertTrue(self.CI.CS.out_sp.commaSteeringConfirmed)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 2)
+
+  def test_comma_steering_false_without_a_positive_match(self):
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    nn, _, sp, _ = self._drive_acc_to_hda(20, None, 300)
+    self.assertTrue(sp.commaSteeringConfirmed)
+
+    # 0xCB stays active with our angle but carries the ADRV's own gain: a substitution, not our output.
+    cmd_angle, cmd_gain, _ = self.CI.CS.op_lat_cmd
+    nn, _, sp, _ = self._drive_acc_to_hda(nn, (cmd_angle, 0.20, 2), 1)
+    self.assertFalse(sp.commaSteeringConfirmed)
+    # Our angle and gain with an inactive 0xCB are also not a positive match.
+    nn, _, sp, _ = self._drive_acc_to_hda(nn, (cmd_angle, cmd_gain, 1), 1)
+    self.assertFalse(sp.commaSteeringConfirmed)
+
+  def test_comma_steering_false_on_driver_override(self):
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    nn, _, sp, _ = self._drive_acc_to_hda(20, None, 300)
+    self.assertTrue(sp.commaSteeringConfirmed)
+
+    nn, cs, sp, _ = self._drive_acc_to_hda(nn, None, 12, torque=500.0)
+    self.assertTrue(cs.steeringPressed)
+    self.assertFalse(sp.commaSteeringConfirmed)
+
+    # After the release and the watchdog's override grace, a faithful relay confirms again.
+    nn, _, sp, _ = self._drive_acc_to_hda(nn, None, PRESSED_GRACE_FRAMES + 10)
+    self.assertTrue(sp.commaSteeringConfirmed)
+
+  def test_comma_steering_false_on_stale_or_invalid_relay(self):
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    nn, _, sp, _ = self._drive_acc_to_hda(20, None, 300)
+    self.assertTrue(sp.commaSteeringConfirmed)
+
+    # 0xCB missing for three frames (60 ms): the badge's own freshness bound has expired even though the
+    # platform's generic 10-frame liveness gate has not dropped lateral.
+    nn, _, sp, _ = self._drive_acc_to_hda(nn, None, 3, include_cb=False)
+    self.assertFalse(sp.commaSteeringConfirmed)
+    self.assertFalse(self.CI.CS.telluride_lateral_blocked)
+
+    # Checksum-invalid 0xCB frames are dropped by the parser, so their signal timestamps do not advance.
+    nn, _, sp, _ = self._drive_acc_to_hda(nn, None, 1)
+    self.assertTrue(sp.commaSteeringConfirmed)
+    nn, _, sp, _ = self._drive_acc_to_hda(nn, None, 3, corrupt_cb=True)
+    self.assertFalse(sp.commaSteeringConfirmed)
+    self.assertFalse(self.CI.CS.telluride_lateral_blocked)
+
+  def test_comma_steering_needs_fresh_mdps_angle_control_active(self):
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    nn, _, sp, _ = self._drive_acc_to_hda(20, None, 300)
+    self.assertTrue(sp.commaSteeringConfirmed)
+
+    nn, _, sp, _ = self._drive_acc_to_hda(nn, None, 1, mdps_active=1)
+    self.assertFalse(sp.commaSteeringConfirmed)
+
+  def test_comma_steering_false_when_output_is_withheld_after_app_latactive(self):
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    nn, _, sp, _ = self._drive_acc_to_hda(20, None, 300)
+    self.assertTrue(sp.commaSteeringConfirmed)
+
+    # App lateral permission stays high, but the relay substitution trips the authority fault and the
+    # controller withholds the LKAS output. The badge must follow the real output, not the app request.
+    nn, cs, sp, sends = self._drive_acc_to_hda(nn, (0.0, 0.20, 2), PERSIST_FRAMES)
+    self.assertTrue(self.CI.CS.adrv_relay_watchdog.fault)
+    self.assertFalse(self.CI.CS.op_lat_cmd[2])
+    self.assertFalse(sp.commaSteeringConfirmed)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 1)
+
+  def test_comma_steering_false_when_app_does_not_request_lateral(self):
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    nn, _, sp, _ = self._drive_acc_to_hda(20, None, 300)
+    self.assertTrue(sp.commaSteeringConfirmed)
+
+    nn, _, sp, sends = self._drive_acc_to_hda(nn, None, 3, lat_active=False)
+    self.assertFalse(sp.commaSteeringConfirmed)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 1)
 
 
 if __name__ == "__main__":

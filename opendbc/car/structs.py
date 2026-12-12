@@ -173,3 +173,4 @@ class CarStateSP:
   stockLfaOffFailed: bool = auto_field()  # it did not switch off after the last attempt
   stockLfaAutoSuppressing: bool = auto_field()  # auto-suppress is switching the car's own lane centering off at HDA arm
   stockLfaAutoSuppressFailed: bool = auto_field()  # auto-suppress ran out of attempts; stock HDA keeps the steering
+  commaSteeringConfirmed: bool = auto_field()  # display-only: the car is currently relaying an active comma angle request (LQ2)

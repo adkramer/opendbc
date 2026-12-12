@@ -126,6 +126,9 @@ _FEEDBACK_RATES = {
   0x10B: 25.0,
 }
 
+# Display-only freshness bound for the post-gate command and 100 Hz relay and MDPS feedback.
+_COMMA_STEERING_MAX_AGE_NS = 50_000_000
+
 
 def _enum_raw(value) -> int:
   # capnp dynamic enums expose .raw, Python IntEnums are already ints
@@ -273,7 +276,31 @@ class CarState(HyundaiCarState):
     # Generic MADS pause field: lateral must yield while a verified input is missing. Stock ACC/HDA
     # no longer reach this branch; relay authority is handled by the watchdog fault instead.
     ret_sp.stockLateralActive = self.telluride_lateral_blocked
+    ret_sp.commaSteeringConfirmed = self._comma_steering_confirmed(cp, ret)
     return ret, ret_sp
+
+  def _comma_steering_confirmed(self, cp, ret) -> bool:
+    """Match a recent post-gate command to live Kia relay and MDPS feedback for display."""
+    if self.CP.dashcamOnly or self.CP.carFingerprint != CAR.KIA_TELLURIDE_LQ2:
+      return False
+    if not self.op_lat_cmd[2] or ret.steeringPressed or ret.steerFaultTemporary or ret.steerFaultPermanent or self.telluride_lateral_blocked:
+      return False
+
+    now_ns = cp._last_update_nanos
+    # CAN receive and controller output can straddle each other between card cycles.
+    if self.op_lat_cmd_ns <= 0 or abs(now_ns - self.op_lat_cmd_ns) > _COMMA_STEERING_MAX_AGE_NS:
+      return False
+    # Signal timestamps only advance on frames the parser accepted (checksum and counter happy), so these also
+    # establish that the corroborating frames themselves are checksum-valid, not just that the bus is alive.
+    relay_ts = cp.ts_nanos.get("LFA_ALT", {}).get("ADAS_ActvACILvl2Sta", 0)
+    mdps_ts = cp.ts_nanos.get("MDPS", {}).get("MDPS_ADASAciActvSta_Lv2", 0)
+    for ts in (relay_ts, mdps_ts):
+      if ts <= 0 or not 0 <= now_ns - ts <= _COMMA_STEERING_MAX_AGE_NS:
+        return False
+
+    if int(cp.vl["MDPS"]["MDPS_ADASAciActvSta_Lv2"]) != 2:
+      return False
+    return self.adrv_relay_watchdog.confirmed
 
 
 class CarController(HyundaiCarController):

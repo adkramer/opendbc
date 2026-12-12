@@ -213,8 +213,10 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
       apply_torque = 0
 
     self.apply_torque_last = apply_torque
-    # for the ADRV relay watchdog in carstate_ext (angle-steering cars): what we are about to put on the bus
+    # for the ADRV relay watchdog in carstate_ext (angle-steering cars): what we are about to put on the bus, and when.
+    # This is the post-gate command: an authority/reentry gate above has already forced latActive false.
     CS.op_lat_cmd = (self.apply_angle_last, self.apply_torque_last, bool(apply_steer_req))
+    CS.op_lat_cmd_ns = now_nanos
 
     # 2026 Palisade LX3: the car's own lane centering switches itself on when the ADRV arms HDA and then stays on for
     # the rest of the drive, because the only input that toggles it is the camera's LKAS_ALT.LFA_BUTTON, which panda

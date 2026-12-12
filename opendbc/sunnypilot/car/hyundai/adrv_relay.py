@@ -46,6 +46,7 @@ PRESSED_GRACE_FRAMES = 50
 PERSIST_FRAMES = 30
 GAIN_ONLY_PERSIST_FRAMES = 90
 HOLD_FRAMES = 500
+CONFIRM_FRAMES = 3  # 0.03 s of a genuine, meaningful relay match before telemetry calls it confirmed
 DT = 0.01
 
 
@@ -58,10 +59,16 @@ class AdrvRelayWatchdog:
     self.mismatch = False
     self.gain_only_frames = 0
     self.relay_idle = True
+    # positive counterpart of the fault, for display-only telemetry: a fresh meaningful match, not merely "no fault"
+    self.confirmed_frames = 0
 
   @property
   def fault(self) -> bool:
     return self.hold_frames > 0
+
+  @property
+  def confirmed(self) -> bool:
+    return self.confirmed_frames >= CONFIRM_FRAMES
 
   def update(self, cmd_angle: float, cmd_gain: float, cmd_active: bool,
              relay_angle: float, relay_gain: float, relay_active: bool, steering_pressed: bool = False) -> bool:
@@ -84,11 +91,15 @@ class AdrvRelayWatchdog:
     elif self.grace_frames > 0:
       self.grace_frames -= 1
 
+    matched = False
     if cmd_active and not in_override:
       gain_mismatch = abs(cmd_gain - relay_gain) > GAIN_TOL
       angle_mismatch = abs(self.model_angle - relay_angle) > ANGLE_TOL_DEG + ANGLE_RATE_TOL_S * model_rate
       self.mismatch = (not relay_active) or gain_mismatch or angle_mismatch
       gain_only = self.mismatch and relay_active and gain_mismatch and not angle_mismatch
+      # same evidence, positive direction: the relay is active, carries our gain at a non-idle level, and its angle is
+      # tracking ours. A held fault (or a frame inside the override grace) can never be a confirmation.
+      matched = relay_active and relay_gain > IDLE_GAIN_TOL and not self.mismatch and self.hold_frames == 0
     else:
       self.mismatch = False
       gain_only = False
@@ -96,6 +107,7 @@ class AdrvRelayWatchdog:
     # the relay has let go when it is inactive, or active but carrying no torque-reduction gain of its own
     self.relay_idle = (not relay_active) or (relay_gain <= IDLE_GAIN_TOL)
 
+    self.confirmed_frames = self.confirmed_frames + 1 if matched else 0
     self.mismatch_frames = self.mismatch_frames + 1 if self.mismatch else 0
     self.gain_only_frames = self.gain_only_frames + 1 if gain_only else 0
     # only the longer threshold if every frame of this run has been gain-only; one frame of angle divergence puts the
