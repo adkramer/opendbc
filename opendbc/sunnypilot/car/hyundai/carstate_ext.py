@@ -130,8 +130,11 @@ class CarStateExt:
 
     ret_sp.speedLimit = self.update_speed_limit(cp, cp_cam) * speed_factor
 
-    if self.CP_SP.flags & HyundaiFlagsSP.CANFD_ADRV_LATERAL_TAKEOVER:
-      # 1. HDA-road gate. There is no longer a blanket "stock ACC is engaged" gate: openpilot steers through stock
+    takeover = bool(self.CP_SP.flags & HyundaiFlagsSP.CANFD_ADRV_LATERAL_TAKEOVER)
+    relay_watchdog = takeover or bool(self.CP_SP.flags & HyundaiFlagsSP.CANFD_ADRV_RELAY_WATCHDOG)
+
+    if takeover:
+      # 1. LX3 HDA-road gate. There is no longer a blanket "stock ACC is engaged" gate: openpilot steers through stock
       #    cruise on this car, and only yields inside an HDA window, which it then takes back (see stock_lfa.py).
       #    ret_sp.stockLateralActive is therefore never set here. the ADRV lights HDA_ICON in LFAHDA_CLUSTER (0x1E0, E-CAN, 20 Hz) within ~0.1 s of ACC
       #    engaging whenever its navigation says the road qualifies for HDA, and it then takes the steering itself as
@@ -152,14 +155,20 @@ class CarStateExt:
       ret_sp.stockLfaAutoSuppressing = self.stock_lfa_auto_requested
       ret_sp.stockLfaAutoSuppressFailed = self.stock_lfa_auto_failed
 
+    if relay_watchdog:
       # 2. Relay watchdog: LFA_ALT (0xCB) on E-CAN is what the MDPS steers to. Normally it is a byte-faithful relay of
       #    our last LKAS_ALT. If it stops matching while we are commanding, we have lost authority: raise the
       #    steer-unavailable fault so lateral drops with an alert. See adrv_relay.py for the thresholds and evidence.
+      #    The LX3 takeover gate above is deliberately not implied by CANFD_ADRV_RELAY_WATCHDOG: a car that only needs
+      #    the authority monitor must not inherit the HDA-road pause or the stock-LFA button takeover.
       relay = cp.vl["LFA_ALT"]
       cmd_angle, cmd_gain, cmd_active = self.op_lat_cmd
       relay_fault = self.adrv_relay_watchdog.update(cmd_angle, cmd_gain, cmd_active,
                                                     relay["ADAS_StrAnglReqVal"], relay["ADAS_ACIAnglTqRedcGainVal"],
                                                     relay["ADAS_ActvACILvl2Sta"] == 2, ret.steeringPressed)
+      ret.steerFaultTemporary = ret.steerFaultTemporary or relay_fault
+
+    if takeover:
       # 3. MDPS_ADAS_AciFltSig_Lv2 blips for a single frame during engine auto start-stop restarts at standstill: on
       #    route 69fb86b6677ce882/00000035--a701ae3a3f both blips (490.43 and 589.84 s, 0 mph, ACC stop-and-go) sit
       #    0.3 s before the same set of ECU status bits that flip at every engine restart, and each produced an
@@ -169,4 +178,4 @@ class CarStateExt:
       aci_fault = cp.vl["MDPS"]["MDPS_ADAS_AciFltSig_Lv2"] != 0
       self.mdps_aci_fault_frames = self.mdps_aci_fault_frames + 1 if aci_fault else 0
       lka_fail = cp.vl["MDPS"]["MDPS_LkaFailSta"] != 0
-      ret.steerFaultTemporary = lka_fail or (self.mdps_aci_fault_frames >= MDPS_ACI_FAULT_DEBOUNCE_FRAMES) or relay_fault
+      ret.steerFaultTemporary = lka_fail or (self.mdps_aci_fault_frames >= MDPS_ACI_FAULT_DEBOUNCE_FRAMES) or ret.steerFaultTemporary

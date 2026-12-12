@@ -92,3 +92,8 @@ class HyundaiFlagsSP(IntFlag):
   # engaged, arms HDA and substitutes its own lateral request on 0xCB. openpilot lateral must yield while stock ACC is
   # engaged and watch the relay. Seen on the 2026 Palisade (LX3), route 69fb86b6677ce882/00000018--30cfc70d81.
   CANFD_ADRV_LATERAL_TAKEOVER = 2 ** 12
+  # Monitor the same 0x110 -> 0xCB relay without the LX3 HDA-road gate, stock-LFA button takeover or hidden LFA status.
+  # Used by the 2027 Telluride (LQ2), where the car's own LFA_ICON/0xCB can be active before, during and after the HDA
+  # icon, so the icon alone is not evidence that stock steering owns the wheel. When the relay stops matching our
+  # command, that is the authority loss and lateral must yield.
+  CANFD_ADRV_RELAY_WATCHDOG = 2 ** 15

@@ -17,22 +17,49 @@ Supported configuration (the exact observed car, verified from read-only vehicle
   * Stock longitudinal only (no ADAS ECU firmware in the fingerprint): openpilotLongitudinalControl
     is forced off, pcmCruise is true.
 
-First milestone (deliberate, and the only mode wired here):
-  * Lateral is allowed only while stock ACC is NOT engaged (ACCMode 0/4) and HDA is not active.
-    When either is engaged, the normal MADS ``CC.latActive`` request is turned into an inactive
-    steering frame and the generic ``CarStateSP.stockLateralActive`` flag is raised.
-  * No stock cruise/lane button is ever spoofed: cancel/resume requests are suppressed in the
-    Telluride controller. The LQ2 cancel code is unverified, and the 0x08 main button is a toggle
-    that can only be used as an ACC-off request after on-car validation.
-  * All inputs fail closed. The gate needs a live, valid camera bus (0x110 and 0x362), a live
-    E-CAN (including 0xCB feedback and 0x10B buttons) and a decoded SCC/HDA state.
+Second milestone: stock ACC and HDA2 are not lateral gates; relay fidelity is. Lateral is allowed
+while the ADAS ECU is actually relaying our request:
+  * Stock ACC and HDA2 remain entirely factory-controlled. The Telluride controller sends no
+    cruise/lane button, no SCC_CONTROL/ACCELERATOR frame and no LFA_ALT (0xCB). Only LKAS_ALT
+    (0x110) and the CAM_0x362 lane-line suppressor leave the comma.
+  * Stock ACC being engaged is not a lateral gate. HDA_ICON being lit is not a lateral gate
+    either: in the passive HDA capture HDA_ICON was lit for 29.4 s while factory LFA (LFA_ICON=2
+    and 0xCB active) had already started 14.6 s earlier and continued 8.1 s after; the steering path
+    did not change when the icon lit. HDA_ICON is kept as telemetry only.
+  * The authority gate is the relay. The existing AdrvRelayWatchdog compares the angle/gain we put
+    on 0x110 with LFA_ALT (0xCB), the signal the MDPS follows. If a sustained mismatch shows that
+    the ADAS ECU is substituting its own request, ``steerFaultTemporary`` is raised and the
+    controller independently turns the LKAS frame inactive. No stock button is spoofed to take the
+    wheel back, and no Palisade-only HDA-road pre-yield or LFA takeover is enabled.
+  * Feedback liveness still fails closed. Missing/stale camera or E-CAN signals pause lateral via
+    the generic ``CarStateSP.stockLateralActive`` path. If feedback had been valid and is then
+    lost, ``steerFaultTemporary`` is raised as well, so a sustained loss needs a fresh engagement
+    rather than silently resuming when the bus returns.
+
+Recovery after a relay fault is explicit: the watchdog hold (5 s at 100 Hz) only runs down while
+0xCB is idle (inactive, or active with no torque-reduction gain of its own), so a sustained
+substitution never auto-rearms. Once the relay is idle the fault clears, but the controller keeps
+the LKAS frame inactive even if the app's lateral permission stayed high. Re-entry requires a fresh
+driver LFA press after a clean frame with permission already low; a press made during the loss, a
+latActive false/true pulse with no press, or a press while permission is still high does not clear
+it. Releasing ACC or braking is not a recovery action.
 
 Unsupported configurations are not presented as ready. Any other LQ2 fingerprint/message set
 falls back to ``dashcamOnly`` + the panda ``noOutput`` safety model from ``_get_params``.
 
+Observed in read-only car logs: active ACC-off commands were echoed on 0xCB within 0.2 deg p95
+(about 3,500 samples replayed against the unmodified watchdog: no faults). That is ACC-off
+active-relay evidence only. It does not show what the LQ2 ADAS ECU does with comma 0x110 while
+stock ACC/HDA is engaged. If it substitutes its own request, the watchdog is the detector and
+lateral yields.
+
 Still unverified on a vehicle (state this, do not assume):
-  * Whether the LQ2 ADAS ECU relays our 0x110 onto 0xCB at all. The passive logs only show that
-    the ADAS ECU can drive 0xCB itself while the camera's 0x110 is inactive.
+  * Relay behavior while stock ACC and/or HDA2 is engaged. A faithful relay means lateral can
+    stay active through the icon; a substitution means it drops. No active-comma LQ2 log covers
+    either case yet.
+  * Whether the LQ2 stock lane centering can be switched off, and by which message. The LX3 LFA
+    button spoof is not evidenced here and is deliberately not enabled, so there is no automatic
+    hand-back from factory HDA2: the driver has to re-engage after the stock system releases.
   * The LQ2 angle model. The panda is explicitly given the existing baseline fallback (model 0),
     not a Telluride measurement and not a proven LQ2 limit. A measured wheelbase/steering
     ratio/slip factor and a panda model id are required to replace it.
@@ -47,7 +74,7 @@ from opendbc.car.hyundai.fingerprints import FW_VERSIONS
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.interface import CarInterface as HyundaiCarInterface
 from opendbc.car.hyundai.values import CAR, Buttons, HyundaiFlags
-from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -144,7 +171,10 @@ def _telluride_supported(fingerprint: dict[int, dict[int, int]], car_fw) -> bool
 
 
 class CarState(HyundaiCarState):
-  """Hyundai CAN-FD CarState with the LQ2 counter step and the first-milestone stock gate.
+  """Hyundai CAN-FD CarState with the LQ2 counter step and the relay-authority gate.
+
+  Stock ACC/HDA state is decoded for diagnostics and tests, but neither gates lateral: the relay
+  watchdog (enabled by HyundaiFlagsSP.CANFD_ADRV_RELAY_WATCHDOG) is the authority signal.
 
   Driver override signal path (signal-level; the LQ2 vehicle-level response is unverified):
   MDPS 0xEA ``MDPS_StrTqSnsrVal`` (bits 80-92, offset 4095) -> ``CarState.steeringTorque`` ->
@@ -163,6 +193,10 @@ class CarState(HyundaiCarState):
     self.telluride_lateral_block_reason = "not initialized"
     self.telluride_stock_acc_engaged = True
     self.telluride_hda_active = True
+    self.telluride_lfa_icon = 0
+    # only a loss after the feedback has been trusted once is a fault; before the first valid frame the
+    # car is simply not ready and must not raise a steering alert
+    self.telluride_feedback_ever_valid = False
     # Safe default if apply() is reached before the first update(); the normal update overwrites
     # this with the camera's last CAM_0x362 frame.
     self.lfa_block_msg = {f"BYTE{i}": 0 for i in range(3, 32) if i != 7} | {"COUNTER": 0}
@@ -196,11 +230,16 @@ class CarState(HyundaiCarState):
     # Verified feedback/liveness signals. Reading them adds them to the parser, so can_valid below
     # covers them: a stale 0x110/0xCB/0x1E0 blocks lateral instead of being treated as "off".
     hda_icon = int(cp.vl["LFAHDA_CLUSTER"]["HDA_ICON"])
+    lfa_icon = int(cp.vl["LFAHDA_CLUSTER"]["LFA_ICON"])
     cp.vl["LFA_ALT"]
     cp_cam.vl["LKAS_ALT"]
 
+    # Diagnostics only, deliberately not gates. LQ2 factory logs show LFA_ICON=2/0xCB active before,
+    # during and after the 29.4 s HDA_ICON window, and LFA/0xCB were already steering 14.6 s before
+    # the icon lit, so HDA_ICON does not identify who commands the MDPS. The relay watchdog does.
     self.telluride_stock_acc_engaged = bool(ret.cruiseState.enabled)
     self.telluride_hda_active = hda_icon == 1
+    self.telluride_lfa_icon = lfa_icon
 
     now_ns = cp._last_update_nanos
     stale = [hex(addr) for addr, rate in _FEEDBACK_RATES.items()
@@ -219,32 +258,70 @@ class CarState(HyundaiCarState):
       reason = "camera feedback invalid"
     elif stale:
       reason = "stale feedback: " + ", ".join(stale)
-    elif self.telluride_stock_acc_engaged:
-      reason = "stock ACC engaged"
-    elif self.telluride_hda_active:
-      reason = "stock HDA active"
     else:
       reason = ""
 
     self.telluride_lateral_blocked = bool(reason)
     self.telluride_lateral_block_reason = reason or "ok"
-    # Generic MADS field: the stock system owns the wheel, so openpilot lateral must yield.
+    if not self.telluride_lateral_blocked:
+      self.telluride_feedback_ever_valid = True
+    elif self.telluride_feedback_ever_valid:
+      # Feedback that was trusted and then went missing/stale is a fault, not a silent pause: the app
+      # soft-disables and a fresh engagement is required. Before the first valid frame this stays a
+      # plain NO_ENTRY so startup never raises "Steering Assist Temporarily Unavailable".
+      ret.steerFaultTemporary = True
+    # Generic MADS pause field: lateral must yield while a verified input is missing. Stock ACC/HDA
+    # no longer reach this branch; relay authority is handled by the watchdog fault instead.
     ret_sp.stockLateralActive = self.telluride_lateral_blocked
     return ret, ret_sp
 
 
 class CarController(HyundaiCarController):
-  """Normal Hyundai controller with two Telluride first-milestone constraints."""
+  """Normal Hyundai controller with the Telluride stock-longitudinal and authority constraints."""
+
+  def __init__(self, dbc_names, CP, CP_SP):
+    super().__init__(dbc_names, CP, CP_SP)
+    # A real authority/feedback loss while lateral is being commanded must not re-arm just because
+    # the app's lateral permission stayed high: steerFaultTemporary can be suppressed while the driver
+    # holds the wheel and stockLateralActive silently resumes when it clears. This latch gates the
+    # actual LKAS frame until a fresh driver LFA press arrives after a clean frame with permission
+    # already low; a pre-recovery press, a latActive false/true pulse alone, or a press while
+    # permission is still high do not clear it.
+    self.telluride_reentry_required = False
+    self.telluride_reentry_armed = False
 
   def update(self, CC, CC_SP, CS, now_nanos):
     builder = CC.as_builder()
 
-    # No stock ACC/lane button spoofing in this milestone. A cancel would have to become either an
-    # unverified 0x10B 0x04 or the 0x08 main toggle; neither is wired until validated on the car.
+    # No stock ACC/lane button spoofing. A cancel would have to become either an unverified 0x10B
+    # 0x04 or the 0x08 main toggle; neither is wired until validated on the car. This also keeps a
+    # brake-initiated ACC cancel entirely on the factory side.
     builder.cruiseControl.cancel = False
     builder.cruiseControl.resume = False
 
-    if getattr(CS, "telluride_lateral_blocked", True):
+    # The watchdog's fault has to gate the frame we actually put on the bus, not only the app's
+    # CC.latActive request. A stale/missing feedback gate already produces the same inactive frame.
+    relay_fault = bool(getattr(getattr(CS, "adrv_relay_watchdog", None), "fault", False))
+    feedback_blocked = bool(getattr(CS, "telluride_lateral_blocked", True))
+    authority_lost = feedback_blocked or relay_fault
+
+    # Only accept an LFA press after a clean frame has already been observed (so a press made during
+    # the loss cannot count), and only while the app's lateral permission is actually low (so a press
+    # arriving with stale high permission still cannot clear the latch).
+    fresh_lfa_press = any(be.type == ButtonType.lkas and be.pressed for be in CS.out.buttonEvents)
+    if (self.telluride_reentry_required and self.telluride_reentry_armed and fresh_lfa_press
+        and not authority_lost and not CC.latActive):
+      self.telluride_reentry_required = False
+      self.telluride_reentry_armed = False
+
+    was_commanded = bool(getattr(CS, "op_lat_cmd", (0.0, 0.0, False))[2])
+    if authority_lost and (was_commanded or self.telluride_reentry_required):
+      self.telluride_reentry_required = True
+      self.telluride_reentry_armed = False
+    elif self.telluride_reentry_required:
+      self.telluride_reentry_armed = True
+
+    if authority_lost or self.telluride_reentry_required:
       # Inactive posture: no angle/gain request and no "openpilot enabled" status.
       builder.latActive = False
       builder.enabled = False
@@ -298,7 +375,8 @@ class CarInterface(HyundaiCarInterface):
     # The supported message set is wired, but two vehicle-level facts are still unverified. Log them
     # rather than letting a working interface imply they were measured.
     carlog.warning("Detected %s: LQ2 development control path; angle model is panda baseline fallback " +
-                   "(not measured/proven), ADRV 0x110->0xCB relay behavior is unverified on a vehicle", candidate)
+                   "(not measured/proven); 0x110->0xCB relay verified only for active ACC-off commands; " +
+                   "stock-ACC/HDA relay behavior is unverified", candidate)
     return ret
 
   @staticmethod
@@ -311,15 +389,15 @@ class CarInterface(HyundaiCarInterface):
       # the car's own 0x105 stream cannot satisfy controls_allowed.
       ret.safetyParam |= HyundaiSafetyFlagsSP.CANFD_TELLURIDE_HYBRID_RX
 
+    if candidate == CANDIDATE and _telluride_supported(fingerprint, car_fw):
+      # Watch the 0x110 -> 0xCB relay, but do not enable the LX3 HDA-road gate, stock-LFA button
+      # takeover or hidden LFA status. Those rely on LX3 route findings that are not evidenced on
+      # LQ2; a faithful relay lets lateral stay active through the HDA icon and a substitution is
+      # caught by the watchdog instead.
+      ret.flags |= HyundaiFlagsSP.CANFD_ADRV_RELAY_WATCHDOG.value
+
     # Angle model fallback, exact path: the base uses ANGLE_STEERING_MODEL_BY_CAR.get(candidate, 0)
     # (LQ2 is intentionally absent -> 0), and the panda's hyundai_get_angle_model_id() clamps any
     # out-of-range id to HYUNDAI_ANGLE_MODEL_BASELINE (0). That baseline is an existing fallback
     # (KIA_SPORTAGE_HEV_2026 physics), NOT a measured or proven LQ2 model.
     return ret
-
-  def apply(self, c: structs.CarControl, c_sp: structs.CarControlSP, now_nanos: int | None = None):
-    if getattr(self.CS, "telluride_lateral_blocked", True) and c.latActive:
-      builder = c.as_builder()
-      builder.latActive = False
-      c = builder.as_reader()
-    return super().apply(c, c_sp, now_nanos)

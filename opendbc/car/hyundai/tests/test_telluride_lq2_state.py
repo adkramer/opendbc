@@ -13,7 +13,8 @@ from opendbc.car import Bus, CanData, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags
 from opendbc.car.hyundai.tests.telluride_common import CANDIDATE, supported_interface
-from opendbc.sunnypilot.car.hyundai.values import HyundaiSafetyFlagsSP
+from opendbc.sunnypilot.car.hyundai.adrv_relay import HOLD_FRAMES
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
 _PACKER = CANPacker("hyundai_canfd_generated")
@@ -30,7 +31,7 @@ def _frame(name, counter, bus=1, **values):
 def _packet(n, gear=4, brake=0, wheels=(10.0, 10.0, 10.0, 10.0), steer=0.0, torque=0.0, gas=0.0,
             button=0, main_mode=0, acc_mode=0, cruise_standstill=0, distance_setting=0,
             v_set=255, distance_unit=1, hda=0, lfa_icon=0, relay_active=1, relay_gain=0.0,
-            seatbelt=1, door=0, lat_accel=0.0, include_cb=True, include_cam=True):
+            relay_angle=None, seatbelt=1, door=0, lat_accel=0.0, include_cb=True, include_cam=True):
   fl, fr, rl, rr = wheels
   frames = [
     _frame("GEAR_SHIFTER", n * 2, GEAR=gear),
@@ -56,7 +57,8 @@ def _packet(n, gear=4, brake=0, wheels=(10.0, 10.0, 10.0, 10.0), steer=0.0, torq
   ]
   if include_cb:
     frames.append(_frame("LFA_ALT", n, ADAS_ActvACILvl2Sta=relay_active,
-                         ADAS_StrAnglReqVal=steer, ADAS_ACIAnglTqRedcGainVal=relay_gain))
+                         ADAS_StrAnglReqVal=steer if relay_angle is None else relay_angle,
+                         ADAS_ACIAnglTqRedcGainVal=relay_gain))
   if include_cam:
     frames += [
       _frame("LKAS_ALT", n, bus=2, LKAS_ANGLE_ACTIVE=1),
@@ -118,6 +120,9 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
                      HyundaiSafetyFlagsSP.CANFD_ALT_WHEEL_BUTTONS)
     self.assertTrue(int(self.CP.flags) & int(HyundaiFlags.CANFD_ALT_WHEEL_BUTTONS))
     self.assertTrue(int(self.CP.flags) & int(HyundaiFlags.CANFD_ALT_BODY_MSGS))
+    # The relay monitor is enabled, but none of the LX3 HDA-road / stock-LFA-takeover behavior is.
+    self.assertTrue(int(self.CP_SP.flags) & int(HyundaiFlagsSP.CANFD_ADRV_RELAY_WATCHDOG))
+    self.assertFalse(int(self.CP_SP.flags) & int(HyundaiFlagsSP.CANFD_ADRV_LATERAL_TAKEOVER))
     self.assertEqual(set(self.CI.can_parsers), {Bus.pt, Bus.cam})
     self.assertEqual(self.CI.can_parsers[Bus.pt].bus, 1)
     self.assertEqual(self.CI.can_parsers[Bus.cam].bus, 2)
@@ -148,6 +153,7 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     self.assertAlmostEqual(cs.cruiseState.speed, 45 * CV.MPH_TO_MS, delta=1e-5)
     self.assertTrue(self.CI.CS.telluride_stock_acc_engaged)
     self.assertTrue(self.CI.CS.telluride_hda_active)
+    self.assertEqual(self.CI.CS.telluride_lfa_icon, 2)
 
   def test_button_off_edges_and_unverified_knob_code(self):
     steps = (
@@ -173,34 +179,165 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     cs, _ = self._update(len(steps), button=0x80)
     self.assertEqual([(e.pressed, e.type) for e in cs.buttonEvents], [(True, ButtonType.lkas)])
 
-  def test_gate_blocks_while_stock_acc_or_hda_engaged(self):
-    for name, kwargs in (("acc", {"main_mode": 1, "acc_mode": 1, "v_set": 45}),
-                         ("hda", {"main_mode": 1, "acc_mode": 4, "v_set": 45, "hda": 1})):
-      with self.subTest(name=name):
-        self.setUp()
-        cs, sp = self._warm(**kwargs)
-        self.assertTrue(cs.canValid)
-        self.assertTrue(self.CI.CS.telluride_lateral_blocked)
-        self.assertTrue(sp.stockLateralActive)
-        cc, cc_sp = _servo(True)
-        _, sends = self.CI.apply(cc, cc_sp, 2_000_000_000)
-        self.assertFalse([s for s in sends if s[0] in (0x10B, 0x1CF, 0x1AA, 0x1A0)])
-        msg = _lkas_alt(sends)
-        self.assertIsNotNone(msg)
-        self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 1)
-        self.assertEqual(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)
+  def _apply_active_lkas(self):
+    cc, cc_sp = _servo(True)
+    _, sends = self.CI.apply(cc, cc_sp, 2_000_000_000)
+    # Stock ACC/HDA/lane buttons stay untouched: only our LKAS request and the lane-line suppressor.
+    self.assertEqual({s[0] for s in sends} - {0x110, 0x362}, set())
+    msg = _lkas_alt(sends)
+    self.assertIsNotNone(msg)
+    return msg
+
+  def test_gate_allows_lateral_with_stock_acc_engaged(self):
+    cs, sp = self._warm(main_mode=1, acc_mode=1, v_set=45, steer=5.0, relay_active=1)
+    self.assertTrue(cs.canValid)
+    self.assertTrue(self.CI.CS.telluride_stock_acc_engaged)
+    self.assertFalse(self.CI.CS.telluride_hda_active)
+    self.assertFalse(self.CI.CS.telluride_lateral_blocked)
+    self.assertFalse(sp.stockLateralActive)
+    msg = self._apply_active_lkas()
+    self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 2)
+    self.assertGreater(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)
+
+  def test_brake_acc_cancel_does_not_pause_lateral(self):
+    # The car cancels ACC with the brake: ACCMode 1 -> 4 while MainMode_ACC stays on. That is a
+    # stock-longitudinal event only; it must not make the vehicle gate drop lateral. The inherited
+    # MADS main-off behavior is a separate 0x08 edge and is untouched.
+    self._warm(main_mode=1, acc_mode=1, v_set=45)
+    cs, sp = self._update(9, main_mode=1, acc_mode=4, v_set=45, brake=1)
+    self.assertTrue(cs.canValid)
+    self.assertTrue(cs.brakePressed)
+    self.assertFalse(cs.cruiseState.enabled)
+    self.assertTrue(cs.cruiseState.available)
+    self.assertFalse(self.CI.CS.telluride_lateral_blocked)
+    self.assertFalse(sp.stockLateralActive)
+    msg = self._apply_active_lkas()
+    self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 2)
+
+  def test_hda_icon_alone_does_not_yield(self):
+    # LQ2 factory data: HDA_ICON lit while LFA/0xCB had already been steering for 14.6 s and kept
+    # steering after it cleared. If the ADAS ECU relays our command faithfully, the icon is not an
+    # authority signal and must not pause lateral. The relay watchdog is the gate.
+    cs, sp = self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2, steer=5.0, relay_active=1)
+    self.assertTrue(cs.canValid)
+    self.assertTrue(self.CI.CS.telluride_hda_active)
+    self.assertEqual(self.CI.CS.telluride_lfa_icon, 2)
+    self.assertFalse(self.CI.CS.telluride_lateral_blocked)
+    self.assertFalse(sp.stockLateralActive)
+    msg = self._apply_active_lkas()
+    self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 2)
 
   def test_gate_allows_lateral_when_acc_and_hda_off(self):
+    # ACC-off rollback: the previous milestone's allowed state must stay allowed and unchanged.
     cs, sp = self._warm(main_mode=1, acc_mode=4, v_set=45, steer=5.0, relay_active=1)
     self.assertTrue(cs.canValid)
     self.assertFalse(self.CI.CS.telluride_lateral_blocked)
     self.assertFalse(sp.stockLateralActive)
-    cc, cc_sp = _servo(True)
-    _, sends = self.CI.apply(cc, cc_sp, 2_000_000_000)
-    self.assertFalse([s for s in sends if s[0] in (0x10B, 0x1CF, 0x1AA, 0x1A0)])
+    msg = self._apply_active_lkas()
+    self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 2)
+    self.assertGreater(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)
+
+  def _drive_acc_to_hda(self, n, relay, frames, lat_active=True, button=0):
+    """One 100 Hz step with the previous controller output relayed on 0xCB.
+
+    ``relay`` is ``None`` for a faithful one-frame-late echo, or ``(angle, gain, active)`` for a
+    substitution. Returns the last CarState and the last send list.
+    """
+    cs = sp = sends = None
+    for _ in range(frames):
+      n += 1
+      if relay is None:
+        cmd_angle, cmd_gain, cmd_active = self.CI.CS.op_lat_cmd
+        relay_frame = (cmd_angle, cmd_gain, 2 if cmd_active else 1)
+      else:
+        relay_frame = relay
+      t = 1_000_000_000 + n * 20_000_000
+      cs, sp = self.CI.update([(t, _packet(n, main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2,
+                                            button=button, steer=self.CI.CS.op_lat_cmd[0],
+                                            relay_angle=relay_frame[0], relay_gain=relay_frame[1],
+                                            relay_active=relay_frame[2]))])
+      cc, cc_sp = _servo(lat_active)
+      _, sends = self.CI.apply(cc, cc_sp, t)
+    return n, cs, sp, sends
+
+  def test_acc_to_hda_faithful_relay_keeps_lateral(self):
+    # ACC engaged and the HDA icon lit, but Kia keeps relaying 0x110 to 0xCB. The relay matches our
+    # command through the gain ramp, so nothing should fault and LKAS stays active.
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    _, cs, sp, sends = self._drive_acc_to_hda(20, None, 300)
+    self.assertFalse(self.CI.CS.adrv_relay_watchdog.fault)
+    self.assertFalse(cs.steerFaultTemporary)
+    self.assertFalse(sp.stockLateralActive)
+    self.assertEqual({s[0] for s in sends} - {0x110, 0x362}, set())
     msg = _lkas_alt(sends)
     self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 2)
     self.assertGreater(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)
+    self.assertEqual(int(msg["LFA_BUTTON"]), 0)  # no Palisade-style stock-LFA spoof
+
+  def test_acc_to_hda_substituted_relay_yields_and_holds(self):
+    # Same ACC/HDA state, but the ADAS ECU substitutes its own angle/gain. The watchdog must trip,
+    # raise steerFaultTemporary, and the controller must emit an inactive LKAS frame even though the
+    # caller still requests lateral. A sustained substitution must not auto-rearm.
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    nn, cs, sp, sends = self._drive_acc_to_hda(20, None, 300)
+    self.assertFalse(self.CI.CS.adrv_relay_watchdog.fault)
+
+    nn, cs, sp, sends = self._drive_acc_to_hda(nn, (0.0, 0.20, 2), 40)
+    self.assertTrue(self.CI.CS.adrv_relay_watchdog.fault)
+    self.assertTrue(cs.steerFaultTemporary)
+    self.assertFalse(sp.stockLateralActive)
+    msg = _lkas_alt(sends)
+    self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 1)
+    self.assertEqual(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)
+    self.assertFalse(self.CI.CS.op_lat_cmd[2])
+
+    # The substitute is still holding 0xCB active with its own gain: the 5 s hold must not run down.
+    nn, cs, sp, sends = self._drive_acc_to_hda(nn, (0.0, 0.50, 2), HOLD_FRAMES * 4)
+    self.assertTrue(self.CI.CS.adrv_relay_watchdog.fault)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 1)
+
+    # It finally releases the relay and the watchdog hold runs out, but the app's lateral permission
+    # was never dropped. The car path must stay inactive: recovery alone does not re-arm.
+    nn, cs, sp, sends = self._drive_acc_to_hda(nn, (0.0, 0.0, 1), HOLD_FRAMES)
+    self.assertFalse(self.CI.CS.adrv_relay_watchdog.fault)
+    self.assertTrue(self.CI.CC.telluride_reentry_required)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 1)
+
+  def test_authority_loss_requires_fresh_lfa_after_recovery(self):
+    # Regression: relay fault -> recovery with MADS latActive still high must not re-arm, and only a
+    # fresh driver LFA press through a low-permission app state may clear the car-side gate.
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2)
+    nn, _, _, sends = self._drive_acc_to_hda(20, None, 300)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 2)
+
+    nn, cs, _, sends = self._drive_acc_to_hda(nn, (0.0, 0.20, 2), 40)
+    self.assertTrue(self.CI.CS.adrv_relay_watchdog.fault)
+    self.assertTrue(self.CI.CC.telluride_reentry_required)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 1)
+
+    # A press made while the authority is still lost is ignored, and so is a latActive false/true
+    # pulse without any driver press after the relay releases.
+    nn, _, _, sends = self._drive_acc_to_hda(nn, (0.0, 0.20, 2), 1, button=0x80)
+    self.assertTrue(self.CI.CC.telluride_reentry_required)
+    nn, _, _, _ = self._drive_acc_to_hda(nn, (0.0, 0.0, 1), HOLD_FRAMES, button=0)
+    self.assertFalse(self.CI.CS.adrv_relay_watchdog.fault)
+    nn, _, _, sends = self._drive_acc_to_hda(nn, (0.0, 0.0, 1), 1, lat_active=False)
+    nn, _, _, sends = self._drive_acc_to_hda(nn, (0.0, 0.0, 1), 1, lat_active=True)
+    self.assertTrue(self.CI.CC.telluride_reentry_required)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 1)
+
+    # A press with stale high permission still does not clear it.
+    nn, _, _, sends = self._drive_acc_to_hda(nn, (0.0, 0.0, 1), 1, lat_active=True, button=0x80)
+    self.assertTrue(self.CI.CC.telluride_reentry_required)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 1)
+
+    # Normal app transition: permission low, then a fresh driver press. That clears the latch.
+    nn, _, _, _ = self._drive_acc_to_hda(nn, (0.0, 0.0, 1), 1, lat_active=False, button=0)
+    nn, _, _, sends = self._drive_acc_to_hda(nn, (0.0, 0.0, 1), 1, lat_active=False, button=0x80)
+    self.assertFalse(self.CI.CC.telluride_reentry_required)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 1)
+    nn, _, _, sends = self._drive_acc_to_hda(nn, None, 1, lat_active=True, button=0)
+    self.assertEqual(int(_lkas_alt(sends)["LKAS_ANGLE_ACTIVE"]), 2)
 
   def test_gate_fails_closed_on_stale_or_missing_feedback(self):
     self._warm(main_mode=1, acc_mode=4, v_set=45)
@@ -212,6 +349,8 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     self.assertTrue(self.CI.CS.telluride_lateral_blocked)
     self.assertIn("stale feedback", self.CI.CS.telluride_lateral_block_reason)
     self.assertTrue(sp.stockLateralActive)
+    # Trusted feedback that disappears is a fault, so lateral cannot silently resume when the bus returns.
+    self.assertTrue(cs.steerFaultTemporary)
 
     # Missing 0xCB or camera 0x110 specifically, with everything else still live.
     for name, kwargs in (("cb", {"include_cb": False}), ("cam", {"include_cam": False})):
@@ -222,6 +361,15 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
         cs, _ = self.CI.update([(2_000_000_000, _packet(10, main_mode=1, acc_mode=4, v_set=45, **kwargs))])
         self.assertTrue(self.CI.CS.telluride_lateral_blocked)
         self.assertIn("stale feedback", self.CI.CS.telluride_lateral_block_reason)
+
+  def test_no_feedback_at_startup_blocks_without_steer_fault(self):
+    cs, sp = self.CI.update([(1_000_000_000, [])])
+    self.assertFalse(cs.canValid)
+    self.assertTrue(self.CI.CS.telluride_lateral_blocked)
+    self.assertTrue(sp.stockLateralActive)
+    # The gate is closed, but the car has not been trusted yet: no "Steering Assist Temporarily
+    # Unavailable" alert on every cold start.
+    self.assertFalse(cs.steerFaultTemporary)
 
   def test_cancel_and_resume_are_not_spoofed(self):
     self._warm(main_mode=1, acc_mode=4, v_set=45)
