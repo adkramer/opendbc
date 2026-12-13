@@ -11,11 +11,14 @@ import unittest
 from opendbc.can import CANParser, CANPacker
 from opendbc.car import Bus, CanData, gen_empty_fingerprint, structs
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.hyundai.carcontroller import compute_torque_reduction_gain
-from opendbc.car.hyundai.tests.telluride_common import CANDIDATE, supported_interface
-from opendbc.car.hyundai.values import HyundaiFlags, HyundaiSafetyFlags
+from opendbc.car.hyundai.carcontroller import compute_torque_reduction_gain, get_angle_safety_cp
+from opendbc.car.hyundai.tests.telluride_common import CANDIDATE, SUPPORTED_FINGERPRINT, supported_interface
+from opendbc.car.hyundai.values import CAR, CarControllerParams, HyundaiFlags, HyundaiSafetyFlags
+from opendbc.car.lateral import get_max_angle_vm
+from opendbc.car.vehicle_model import VehicleModel
 from opendbc.sunnypilot.car.hyundai.adrv_relay import HOLD_FRAMES, PERSIST_FRAMES, PRESSED_GRACE_FRAMES
-from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
+from opendbc.sunnypilot.car.hyundai.values import (HyundaiFlagsSP, HyundaiSafetyFlagsSP, HyundaiAngleSteeringModel,
+                                                   ANGLE_MODEL_MASK, ANGLE_MODEL_SHIFT, encode_angle_model_id)
 
 ButtonType = structs.CarState.ButtonEvent.Type
 _PACKER = CANPacker("hyundai_canfd_generated")
@@ -86,11 +89,11 @@ def _lkas_alt(can_sends):
   return dict(parser.vl[0x110])
 
 
-def _servo(lat_active=True, cancel=False, resume=False):
+def _servo(lat_active=True, cancel=False, resume=False, steering_angle_deg=8.0):
   cc = structs.CarControl(
     enabled=False, latActive=lat_active, longActive=False,
     cruiseControl=structs.CarControl.CruiseControl(cancel=cancel, resume=resume),
-    actuators=structs.CarControl.Actuators(steeringAngleDeg=8.0, accel=0.0),
+    actuators=structs.CarControl.Actuators(steeringAngleDeg=steering_angle_deg, accel=0.0),
   ).as_reader()
   cc_sp = structs.CarControlSP()
   cc_sp.mads.available, cc_sp.mads.enabled, cc_sp.mads.active = True, True, True
@@ -124,10 +127,13 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     self.assertEqual(self.CP.safetyConfigs[0].safetyParam,
                      HyundaiSafetyFlags.CANFD_LKA_STEER_MSG | HyundaiSafetyFlags.CANFD_LKA_STEER_MSG_ALT |
                      HyundaiSafetyFlags.CANFD_ALT_BUTTONS | HyundaiSafetyFlags.HYBRID_GAS)
-    # angle model 0 (explicit baseline fallback) + Telluride hybrid RX + wheel buttons
+    # Telluride hybrid RX + wheel buttons + the Palisade LX3 proxy encoded in angle-model bits [11:14]
     self.assertEqual(self.CP_SP.safetyParam,
                      HyundaiSafetyFlagsSP.CANFD_ANGLE_STEERING | HyundaiSafetyFlagsSP.CANFD_TELLURIDE_HYBRID_RX |
-                     HyundaiSafetyFlagsSP.CANFD_ALT_WHEEL_BUTTONS)
+                     HyundaiSafetyFlagsSP.CANFD_ALT_WHEEL_BUTTONS |
+                     encode_angle_model_id(HyundaiAngleSteeringModel.HYUNDAI_PALISADE_LX3))
+    self.assertEqual((self.CP_SP.safetyParam >> ANGLE_MODEL_SHIFT) & ANGLE_MODEL_MASK,
+                     HyundaiAngleSteeringModel.HYUNDAI_PALISADE_LX3)
     self.assertTrue(int(self.CP.flags) & int(HyundaiFlags.CANFD_ALT_WHEEL_BUTTONS))
     self.assertTrue(int(self.CP.flags) & int(HyundaiFlags.CANFD_ALT_BODY_MSGS))
     # The relay monitor is enabled, but none of the LX3 HDA-road / stock-LFA-takeover behavior is.
@@ -143,9 +149,34 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     self.assertTrue(CP.dashcamOnly)
     self.assertFalse(CP.openpilotLongitudinalControl)
     self.assertEqual(CP.safetyConfigs[0].safetyModel, structs.CarParams.SafetyModel.noOutput)
+    self.assertEqual((CP_SP.safetyParam >> ANGLE_MODEL_SHIFT) & ANGLE_MODEL_MASK,
+                     HyundaiAngleSteeringModel.BASELINE)
     CI = self.CarInterface(CP, CP_SP)
     cc, cc_sp = _servo(True)
     self.assertEqual(CI.apply(cc, cc_sp, 0)[1], [])
+
+  def test_unsupported_angle_fingerprint_keeps_baseline_model(self):
+    # Even when the message set still looks like LKA angle steering (LFA_ALT present), an unsupported
+    # LQ2 (here: no matching firmware) must stay noOutput and must not get the supported path's
+    # Palisade proxy. The base interface leaves the model at 0 in that case.
+    CP = self.CarInterface.get_params(CANDIDATE, SUPPORTED_FINGERPRINT, [], False, False, False)
+    CP_SP = self.CarInterface.get_params_sp(CP, CANDIDATE, SUPPORTED_FINGERPRINT, [], False, False, False)
+    self.assertTrue(CP.dashcamOnly)
+    self.assertEqual(CP.safetyConfigs[0].safetyModel, structs.CarParams.SafetyModel.noOutput)
+    self.assertEqual((CP_SP.safetyParam >> ANGLE_MODEL_SHIFT) & ANGLE_MODEL_MASK,
+                     HyundaiAngleSteeringModel.BASELINE)
+    CI = self.CarInterface(CP, CP_SP)
+    cc, cc_sp = _servo(True)
+    self.assertEqual(CI.apply(cc, cc_sp, 0)[1], [])
+
+  def test_angle_safety_vm_tracks_explicit_and_selected_models(self):
+    # The host clamp uses the same physics as the panda's encoded model. Model 0 and an explicitly
+    # selected Sportage (1) map to the existing baseline; the LQ2 supported path selects Palisade (11).
+    for model, expected in ((HyundaiAngleSteeringModel.BASELINE, CAR.KIA_SPORTAGE_HEV_2026),
+                            (HyundaiAngleSteeringModel.KIA_SPORTAGE_HEV_2026, CAR.KIA_SPORTAGE_HEV_2026),
+                            (HyundaiAngleSteeringModel.HYUNDAI_PALISADE_LX3, CAR.HYUNDAI_PALISADE_LX3)):
+      with self.subTest(model=model):
+        self.assertEqual(get_angle_safety_cp(model).carFingerprint, expected)
 
   def test_decodes_verified_signals(self):
     cs, _ = self._warm(gear=4, brake=1, wheels=(20.0, 20.0, 20.0, 20.0), steer=123.4, torque=210.0,
@@ -248,7 +279,8 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     self.assertGreater(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)
 
   def _drive_acc_to_hda(self, n, relay, frames, lat_active=True, button=0, include_cb=True,
-                        corrupt_cb=False, torque=0.0, mdps_active=None, wheel_speed_kph=10.0):
+                        corrupt_cb=False, torque=0.0, mdps_active=None, wheel_speed_kph=10.0,
+                        steering_angle_deg=8.0):
     """One 100 Hz step with the previous controller output relayed on 0xCB.
 
     ``relay`` is ``None`` for a faithful one-frame-late echo, or ``(angle, gain, active)`` for a
@@ -271,7 +303,7 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
       if corrupt_cb:
         packet = [_bad_checksum(f) if f.address == 0x0CB else f for f in packet]
       cs, sp = self.CI.update([(t, packet)])
-      cc, cc_sp = _servo(lat_active)
+      cc, cc_sp = _servo(lat_active, steering_angle_deg=steering_angle_deg)
       _, sends = self.CI.apply(cc, cc_sp, t)
     return n, cs, sp, sends
 
@@ -316,6 +348,35 @@ class TestTellurideLQ2NormalInterface(unittest.TestCase):
     self.assertAlmostEqual(first_release - gain, 0.004, delta=0.0001)
     _, recovered, _ = step(n, 220, 150.0)
     self.assertAlmostEqual(recovered, shelf, delta=0.001)
+
+  def test_high_speed_request_is_clamped_to_panda_angle_model_limit(self):
+    # The supported path selects panda angle model 11 (Palisade LX3 physics), whose highway angle
+    # bound is slightly tighter than the Telluride host model. If the controller kept its larger
+    # host limit the panda would drop the frame and the ADRV relay would drop lateral. It must
+    # instead send a valid clamped command: still active, still nonzero gain, at or below the limit.
+    v = 40.0
+    limits = CarControllerParams(self.CP)
+    model = (self.CP_SP.safetyParam >> ANGLE_MODEL_SHIFT) & ANGLE_MODEL_MASK
+    self.assertEqual(model, HyundaiAngleSteeringModel.HYUNDAI_PALISADE_LX3)
+    lq2_max = get_max_angle_vm(v, VehicleModel(self.CP), limits)
+    panda_max = get_max_angle_vm(v, VehicleModel(get_angle_safety_cp(model)), limits)
+    self.assertLessEqual(panda_max, lq2_max)
+
+    # Hold a request that is clearly beyond the panda's bound.
+    request = panda_max + 2.0
+    self._warm(main_mode=1, acc_mode=1, v_set=45, hda=1, lfa_icon=2, wheels=(v * CV.MS_TO_KPH,) * 4)
+    _, cs, _, sends = self._drive_acc_to_hda(20, None, 400, steering_angle_deg=request,
+                                             wheel_speed_kph=v * CV.MS_TO_KPH)
+    self.assertAlmostEqual(cs.vEgoRaw, v, places=1)
+    self.assertFalse(cs.steerFaultTemporary)
+    self.assertFalse(self.CI.CS.adrv_relay_watchdog.fault)
+
+    msg = _lkas_alt(sends)
+    self.assertEqual(int(msg["LKAS_ANGLE_ACTIVE"]), 2)  # still steering, not the None failsafe
+    self.assertGreater(msg["ADAS_ACIAnglTqRedcGainVal"], 0.0)  # gain was not zeroed
+    sent = msg["ADAS_StrAnglReqVal"]
+    self.assertLessEqual(abs(sent), panda_max + 0.1)  # within the panda's model
+    self.assertGreater(abs(sent), panda_max - 0.5)  # held at the limit, not dropped to 0
 
   def test_acc_to_hda_substituted_relay_yields_and_holds(self):
     # Same ACC/HDA state, but the ADAS ECU substitutes its own angle/gain. The watchdog must trip,

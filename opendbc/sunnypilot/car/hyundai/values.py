@@ -58,10 +58,10 @@ ANGLE_STEERING_MODEL_BY_CAR: dict[str, int] = {
   "GENESIS_GV70_ELECTRIFIED_2ND_GEN":   HyundaiAngleSteeringModel.GENESIS_GV70_E_2ND_GEN,
   "HYUNDAI_AZERA_HEV_7TH_GEN":         HyundaiAngleSteeringModel.HYUNDAI_AZERA_HEV_7TH,
   "HYUNDAI_PALISADE_LX3":               HyundaiAngleSteeringModel.HYUNDAI_PALISADE_LX3,
-  # 2027 Kia Telluride (LQ2) is deliberately NOT listed: there is no measured LQ2 wheelbase,
-  # steer ratio or slip factor, so it takes the generic .get(candidate, 0) BASELINE fallback
-  # (same as KIA_SPORTAGE_HEV_2026) in the interface and the panda's unknown-id clamp. Do not add
-  # an entry here until an LQ2 model id and measurement exist; the fallback is not a validation.
+  # 2027 Kia Telluride (LQ2) is deliberately NOT listed: no LQ2 model has been measured. Its
+  # supported interface overrides the base .get(candidate, 0) encoding with the Palisade LX3 proxy
+  # (id 11); that proxy is still not a validation or measurement for LQ2. Do not add an entry here
+  # until an LQ2 model id and measurement exist.
 }
 
 

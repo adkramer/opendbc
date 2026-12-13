@@ -60,9 +60,10 @@ Still unverified on a vehicle (state this, do not assume):
   * Whether the LQ2 stock lane centering can be switched off, and by which message. The LX3 LFA
     button spoof is not evidenced here and is deliberately not enabled, so there is no automatic
     hand-back from factory HDA2: the driver has to re-engage after the stock system releases.
-  * The LQ2 angle model. The panda is explicitly given the existing baseline fallback (model 0),
-    not a Telluride measurement and not a proven LQ2 limit. A measured wheelbase/steering
-    ratio/slip factor and a panda model id are required to replace it.
+  * The LQ2 angle model. No LQ2 model has been measured, so the supported path selects the existing
+    Palisade LX3 panda model (id 11) as a local candidate proxy. That is neither a Telluride
+    measurement nor a proven LQ2 limit. A measured wheelbase/steering ratio/slip factor and a
+    dedicated panda model id are required to replace it.
   * Brake/cancel/override behavior with comma lateral active, steering tracking and authority.
 """
 
@@ -74,7 +75,8 @@ from opendbc.car.hyundai.fingerprints import FW_VERSIONS
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.interface import CarInterface as HyundaiCarInterface
 from opendbc.car.hyundai.values import CAR, Buttons, HyundaiFlags
-from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
+from opendbc.sunnypilot.car.hyundai.values import (HyundaiFlagsSP, HyundaiSafetyFlagsSP, HyundaiAngleSteeringModel,
+                                                  ANGLE_MODEL_MASK, ANGLE_MODEL_SHIFT, encode_angle_model_id)
 
 ButtonType = structs.CarState.ButtonEvent.Type
 
@@ -401,9 +403,9 @@ class CarInterface(HyundaiCarInterface):
     ret.dashcamOnly = False
     # The supported message set is wired, but two vehicle-level facts are still unverified. Log them
     # rather than letting a working interface imply they were measured.
-    carlog.warning("Detected %s: LQ2 development control path; angle model is panda baseline fallback " +
-                   "(not measured/proven); 0x110->0xCB relay verified only for active ACC-off commands; " +
-                   "stock-ACC/HDA relay behavior is unverified", candidate)
+    carlog.warning("Detected %s: LQ2 development control path; angle model is the Palisade LX3 " +
+                   "proxy (id 11, not measured/proven); 0x110->0xCB relay verified only for active " +
+                   "ACC-off commands; stock-ACC/HDA relay behavior is unverified", candidate)
     return ret
 
   @staticmethod
@@ -423,8 +425,12 @@ class CarInterface(HyundaiCarInterface):
       # caught by the watchdog instead.
       ret.flags |= HyundaiFlagsSP.CANFD_ADRV_RELAY_WATCHDOG.value
 
-    # Angle model fallback, exact path: the base uses ANGLE_STEERING_MODEL_BY_CAR.get(candidate, 0)
-    # (LQ2 is intentionally absent -> 0), and the panda's hyundai_get_angle_model_id() clamps any
-    # out-of-range id to HYUNDAI_ANGLE_MODEL_BASELINE (0). That baseline is an existing fallback
-    # (KIA_SPORTAGE_HEV_2026 physics), NOT a measured or proven LQ2 model.
+      # The LQ2 geometry is not measured. On this supported, angle-steering path only, select the
+      # existing Palisade LX3 panda model (id 11) as a local candidate proxy. The panda's C table is
+      # unchanged and the id still means "Palisade physics", not a validated LQ2 model. Unsupported
+      # fingerprints keep the base model-0 encoding; they are noOutput anyway.
+      if ret.flags & HyundaiFlagsSP.CANFD_ANGLE_STEERING:
+        ret.safetyParam &= ~(ANGLE_MODEL_MASK << ANGLE_MODEL_SHIFT)
+        ret.safetyParam |= encode_angle_model_id(HyundaiAngleSteeringModel.HYUNDAI_PALISADE_LX3)
+
     return ret

@@ -666,8 +666,8 @@ class CAR(Platforms):
   # ADAS ECU -> LFA_ALT 0xCB -> MDPS) car; see opendbc/car/hyundai/telluride.py for the exact
   # supported message set and the unsupported-configuration boundary.
   # Specs are provisional (owner/reference figures) and are not measured Telluride values. There is
-  # no LQ2 angle-steering model: the panda applies the existing baseline fallback (model 0), which
-  # is not an LQ2 validation or a proven limit for this car.
+  # no LQ2 angle-steering model: the supported interface selects the Palisade LX3 proxy (id 11),
+  # which is neither an LQ2 validation nor a proven limit for this car.
   KIA_TELLURIDE_LQ2 = HyundaiCanFDPlatformConfig(
     [],  # No supported-vehicle listing or harness recommendation until validated on a vehicle.
     # Nominal geometry: https://kiamedia.com/us/en/models/telluride-hev/2027/specifications

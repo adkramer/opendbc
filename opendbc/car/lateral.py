@@ -148,19 +148,27 @@ def get_max_angle_vm(v_ego_raw: float, VM: VehicleModel, limits):
 
 
 def apply_steer_angle_limits_vm(apply_angle: float, apply_angle_last: float, v_ego_raw: float, steering_angle: float,
-                                lat_active: bool, limits, VM: VehicleModel) -> float | None:
-  """Apply jerk, accel, and safety limit constraints to steering angle."""
+                                lat_active: bool, limits, VM: VehicleModel, safety_vm: VehicleModel | None = None) -> float | None:
+  """Apply jerk, accel, and safety limit constraints to steering angle.
+
+  An optional ``safety_vm`` applies a second set of physics that the vehicle (or the panda) will
+  also enforce. Its rate and absolute angle bounds are combined with ``VM``'s by taking the tighter
+  of each, so the single rate/angle decision below never exceeds either model.
+  """
   v_ego_raw = max(v_ego_raw, 1)
 
   # *** max lateral jerk limit ***
   max_angle_delta = get_max_angle_delta_vm(v_ego_raw, VM, limits)
+  # *** max lateral accel limit ***
+  max_angle = get_max_angle_vm(v_ego_raw, VM, limits)
+  if safety_vm is not None:
+    max_angle_delta = min(max_angle_delta, get_max_angle_delta_vm(v_ego_raw, safety_vm, limits))
+    max_angle = min(max_angle, get_max_angle_vm(v_ego_raw, safety_vm, limits))
 
   # prevent fault/low speed comfort
   max_angle_delta = min(max_angle_delta, limits.ANGLE_LIMITS.MAX_ANGLE_RATE)
   new_apply_angle = rate_limit(apply_angle, apply_angle_last, -max_angle_delta, max_angle_delta)
 
-  # *** max lateral accel limit ***
-  max_angle = get_max_angle_vm(v_ego_raw, VM, limits)
   new_apply_angle = np.clip(new_apply_angle, -max_angle, max_angle)
 
   # Check if lateral acceleration limits comply with max delta limits

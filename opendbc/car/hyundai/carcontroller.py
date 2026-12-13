@@ -19,7 +19,8 @@ from opendbc.sunnypilot.car.hyundai.longitudinal.controller import LongitudinalC
 from opendbc.sunnypilot.car.hyundai.lead_data_ext import LeadDataCarController
 from opendbc.sunnypilot.car.hyundai.mads import MadsCarController
 from opendbc.sunnypilot.car.hyundai.stock_lfa import StockLfaDisabler
-from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
+from opendbc.sunnypilot.car.hyundai.values import (HyundaiFlagsSP, HyundaiAngleSteeringModel, ANGLE_MODEL_MASK, ANGLE_MODEL_SHIFT,
+                                                   ANGLE_STEERING_MODEL_BY_CAR)
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -39,11 +40,19 @@ CANCEL_BUTTON_DELAY_FRAMES = 10
 
 MAX_ANGLE_RATE = 5
 ANGLE_SAFETY_BASELINE_MODEL = "KIA_SPORTAGE_HEV_2026"
+# Reverse of the interface's angle model map: panda angle model id -> the platform whose physics the
+# panda's table encodes. Unknown/out-of-range ids clamp to model 0 in the panda, hence the fallback.
+ANGLE_SAFETY_MODEL_BY_ID = {model_id: car_name for car_name, model_id in ANGLE_STEERING_MODEL_BY_CAR.items()}
+
+
+def get_angle_safety_cp(angle_model_id: int):
+  """CarParams for the physics the panda enforces for this angle model id."""
+  from opendbc.car.hyundai.interface import CarInterface
+  return CarInterface.get_non_essential_params(ANGLE_SAFETY_MODEL_BY_ID.get(angle_model_id, ANGLE_SAFETY_BASELINE_MODEL))
 
 
 def get_baseline_safety_cp():
-  from opendbc.car.hyundai.interface import CarInterface
-  return CarInterface.get_non_essential_params(ANGLE_SAFETY_BASELINE_MODEL)
+  return get_angle_safety_cp(HyundaiAngleSteeringModel.BASELINE)
 
 
 def compute_torque_reduction_gain(steering_torque, v_ego, lat_active, last_gain, fast_handoff=False, *, handoff_blend=None):
@@ -150,7 +159,13 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
 
     # Vehicle model used for lateral limiting
     self.VM = VehicleModel(CP)
-    self.BASELINE_VM = VehicleModel(get_baseline_safety_cp())
+    # The panda checks the angle request against the physics of its selected angle model. Apply the
+    # same model here (alongside the Telluride model) before sending: a request outside the panda's
+    # bounds is dropped, which the relay watchdog then sees as an authority loss.
+    self.angle_safety_vm = None
+    angle_model = (CP_SP.safetyParam >> ANGLE_MODEL_SHIFT) & ANGLE_MODEL_MASK
+    if CP.carFingerprint == CAR.KIA_TELLURIDE_LQ2:
+      self.angle_safety_vm = VehicleModel(get_angle_safety_cp(angle_model))
     self.apply_angle_last = 0
 
     self.accel_last = 0
@@ -190,12 +205,8 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
       self.angle_filter.update_alpha(float(np.interp(CS.out.vEgo, [5, 10, 20], [0.2, 0.1, 0.0])))
       desired_angle = self.angle_filter.update(desired_angle)
 
-      apply_angle = apply_steer_angle_limits_vm(desired_angle, self.apply_angle_last, v_ego_raw, CS.out.steeringAngleDeg, CC.latActive, self.params, self.VM)
-
-      # if we are not the baseline model, we use the baseline model for further limits to prevent a panda block since it is hardcoded for baseline model.
-      # if self.CP.carFingerprint != ANGLE_SAFETY_BASELINE_MODEL:
-      #   apply_angle = apply_steer_angle_limits_vm(apply_angle or desired_angle, self.apply_angle_last, v_ego_raw, CS.out.steeringAngleDeg, CC.latActive,
-      #                                             self.params, self.BASELINE_VM)
+      apply_angle = apply_steer_angle_limits_vm(desired_angle, self.apply_angle_last, v_ego_raw, CS.out.steeringAngleDeg,
+                                                CC.latActive, self.params, self.VM, safety_vm=self.angle_safety_vm)
 
       apply_torque = compute_torque_reduction_gain(CS.out.steeringTorque, v_ego_raw, CC.latActive, self.apply_torque_last,
                                                    fast_handoff=bool(self.CP.flags & HyundaiFlags.CANFD_FAST_OVERRIDE_HANDOFF),
